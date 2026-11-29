@@ -15,13 +15,19 @@ pub fn valid_position(ticks: i32) -> bool {
 pub struct JointSetting {
     pub id: u8,
     pub zero_ticks: Option<i32>,
+    /// Host-owned register-31 offset; None identifies a legacy software-only zero.
+    #[serde(default)]
+    pub offset_ticks: Option<i32>,
     pub direction: Option<i8>,
     pub min_ticks: Option<i32>,
     pub max_ticks: Option<i32>,
 }
 impl JointSetting {
     pub fn validate(&self) -> Result<()> {
-        if self.direction.is_some_and(|d| d != 1 && d != -1)
+        if self
+            .offset_ticks
+            .is_some_and(|v| !(-4095..=4095).contains(&v))
+            || self.direction.is_some_and(|d| d != 1 && d != -1)
             || self.zero_ticks.is_some_and(|v| !valid_position(v))
             || self.min_ticks.is_some_and(|v| !valid_position(v))
             || self.max_ticks.is_some_and(|v| !valid_position(v))
@@ -63,6 +69,7 @@ impl JointSetting {
 pub struct JointReading {
     pub id: u8,
     pub ticks: Option<i32>,
+    pub offset_ticks: Option<i32>,
     pub torque: Option<bool>,
     pub p: Option<u8>,
     /// Motor drive ceiling, 0..1000; not a calibrated physical torque.
@@ -93,6 +100,7 @@ impl JointReading {
         Self {
             id,
             ticks: None,
+            offset_ticks: None,
             torque: None,
             p: None,
             output_limit: None,
@@ -173,6 +181,7 @@ pub fn settings() -> [JointSetting; NUM_JOINTS] {
     std::array::from_fn(|i| JointSetting {
         id: crate::JOINT_IDS[i],
         zero_ticks: None,
+        offset_ticks: None,
         direction: None,
         min_ticks: None,
         max_ticks: None,
@@ -233,6 +242,7 @@ impl Default for SimDevice {
         let joints = std::array::from_fn(|i| JointSetting {
             id: crate::JOINT_IDS[i],
             zero_ticks: Some(2048),
+            offset_ticks: None,
             direction: Some(1),
             min_ticks: Some(0),
             max_ticks: Some(4095),
@@ -249,6 +259,7 @@ impl Default for SimDevice {
                             / std::f64::consts::TAU)
                         .round() as i32,
                 ),
+                offset_ticks: Some(0),
                 torque: Some(false),
                 p: Some(180),
                 output_limit: Some(1000),
@@ -280,6 +291,18 @@ impl SimDevice {
             DeviceOp::Configure { joints } => {
                 for j in joints {
                     j.validate()?;
+                }
+                for (joint, reading) in joints.iter().zip(self.readings.iter_mut()) {
+                    if let Some(offset) = joint.offset_ticks {
+                        let previous = reading.offset_ticks.unwrap_or(0);
+                        if previous != offset {
+                            reading.ticks = reading
+                                .ticks
+                                .map(|ticks| (ticks - offset + previous).rem_euclid(4096));
+                        }
+                        reading.offset_ticks = Some(offset);
+                        reading.torque = Some(false);
+                    }
                 }
                 self.joints = *joints;
             }

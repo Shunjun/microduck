@@ -1,4 +1,4 @@
-//! Motor backend selection and runtime boundary. No hardware is opened at startup by this module.
+//! Motor backend selection, validated calibration loading and unloaded offset replay.
 use std::path::Path;
 use std::time::Duration;
 
@@ -65,7 +65,11 @@ pub fn calibration_fields(path: &Path) -> Result<serde_json::Value> {
                         !v.is_null()
                             && matches!(
                                 key.as_str(),
-                                "id" | "zero_ticks" | "direction" | "min_ticks" | "max_ticks"
+                                "id" | "zero_ticks"
+                                    | "offset_ticks"
+                                    | "direction"
+                                    | "min_ticks"
+                                    | "max_ticks"
                             )
                     });
                 }
@@ -116,6 +120,14 @@ fn validate_fields(path: &Path, mut fields: serde_json::Value) -> Result<Feetech
     Ok(config)
 }
 
+pub fn open_commissioning(port: &str, path: &Path) -> Result<BusIo> {
+    let mut bus = duck_control::feetech1910::SerialBus::open(port)?;
+    let settings =
+        crate::servo_debug::hardware_zero::prepare(&mut bus, path).map_err(IoError::Bus)?;
+    duck_control::feetech1910::debug::CommissioningIo::with_settings(bus, settings)
+        .map(|io| BusIo::Commissioning(Box::new(io)))
+}
+
 pub enum BusIo {
     Xl330(Box<DynamixelIo>),
     Feetech1910(Box<FeetechIo>),
@@ -125,8 +137,11 @@ pub enum BusIo {
 impl BusIo {
     pub fn open_feetech(port: &str, calibration: &Path) -> Result<Self> {
         // Validate the complete calibration before opening a device or sending any packets.
+        load_feetech_config(calibration)?;
+        let mut bus = duck_control::feetech1910::SerialBus::open(port)?;
+        crate::servo_debug::hardware_zero::prepare(&mut bus, calibration).map_err(IoError::Bus)?;
         let config = load_feetech_config(calibration)?;
-        FeetechIo::open(port, config).map(|io| Self::Feetech1910(Box::new(io)))
+        FeetechIo::new(bus, config).map(|io| Self::Feetech1910(Box::new(io)))
     }
 
     pub fn imu_answers(&mut self) -> Result<bool> {

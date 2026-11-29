@@ -62,6 +62,7 @@ fn joint(id: u8) -> JointCalibration {
     JointCalibration {
         id,
         zero_ticks: 2048,
+        offset_ticks: None,
         direction: 1,
         min_ticks: 1024,
         max_ticks: 3072,
@@ -81,6 +82,7 @@ fn signed_targets_preserve_turns_and_encode_negative_direction_before_writing() 
         JointCalibration {
             id: 3,
             zero_ticks: -68,
+            offset_ticks: None,
             direction: 1,
             min_ticks: -32767,
             max_ticks: 32767,
@@ -88,6 +90,7 @@ fn signed_targets_preserve_turns_and_encode_negative_direction_before_writing() 
         JointCalibration {
             id: 8,
             zero_ticks: 4194,
+            offset_ticks: None,
             direction: -1,
             min_ticks: -32767,
             max_ticks: 32767,
@@ -115,6 +118,7 @@ fn normal_control_reads_signed_and_multiturn_coordinates_without_wrapping() {
             joints: std::array::from_fn(|i| JointCalibration {
                 id: ids[i],
                 zero_ticks: zero,
+                offset_ticks: None,
                 direction: 1,
                 min_ticks: -32767,
                 max_ticks: 32767,

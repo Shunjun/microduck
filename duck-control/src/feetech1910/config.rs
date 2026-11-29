@@ -14,6 +14,9 @@ use std::collections::HashSet;
 pub struct JointCalibration {
     pub id: u8,
     pub zero_ticks: i32,
+    /// Absolute RAM offset replayed by robotd before enabling output.
+    #[serde(default)]
+    pub offset_ticks: Option<i32>,
     /// +1 or -1: maps increasing encoder positions to the training joint axis.
     pub direction: i8,
     /// Measured mechanical limits in the same signed, accumulated coordinate as zero_ticks.
@@ -23,7 +26,11 @@ pub struct JointCalibration {
 impl JointCalibration {
     pub(super) fn validate(&self) -> Result<()> {
         validate_ids(&[self.id])?;
-        if ![-1, 1].contains(&self.direction)
+        if self
+            .offset_ticks
+            .is_some_and(|v| !(-4095..=4095).contains(&v))
+            || self.offset_ticks.is_some() && self.zero_ticks != 2048
+            || ![-1, 1].contains(&self.direction)
             || self.min_ticks >= self.max_ticks
             || !crate::servo_debug::valid_position(self.zero_ticks)
             || !crate::servo_debug::valid_position(self.min_ticks)

@@ -104,7 +104,10 @@ impl Controller {
         let pose = self.stable_reference()?;
         // Do not invent a sign or an axis-zero before observing direction. Saving a
         // new reference invalidates previous directions and endpoint measurements.
-        let joints = duck_control::servo_debug::settings();
+        let mut joints = duck_control::servo_debug::settings();
+        for (joint, previous) in joints.iter_mut().zip(self.status.settings) {
+            joint.offset_ticks = previous.offset_ticks;
+        }
         self.save_guided(
             path,
             io,
@@ -161,6 +164,7 @@ impl Controller {
         let mut joints = self.status.settings;
         joints[i] = JointSetting {
             id,
+            offset_ticks: self.status.settings[i].offset_ticks,
             direction: Some(direction),
             zero_ticks: Some(
                 zero_for_pose(pose[i], direction, DEFAULT_POSITION[i])
@@ -184,6 +188,7 @@ impl Controller {
             // direction, but keep its measured reference and mark it as inferred.
             joints[peer] = JointSetting {
                 id: JOINT_IDS[peer],
+                offset_ticks: self.status.settings[peer].offset_ticks,
                 direction: Some(direction),
                 zero_ticks: Some(
                     zero_for_pose(pose[peer], direction, DEFAULT_POSITION[peer])
@@ -211,25 +216,9 @@ impl Controller {
         document["commissioning_reference_ticks"] = json!(pose);
         document["commissioning_joint_calibrated"] = json!(done);
         document["commissioning_mirrored"] = json!(mirrored);
-        self.device(io, DeviceOp::Configure { joints })?;
-        if let Err(error) = save_step(path, document, true) {
-            self.device(
-                io,
-                DeviceOp::Configure {
-                    joints: self.status.settings,
-                },
-            )
-            .map_err(|rollback| {
-                format!("{error}; restoring session settings failed: {rollback}")
-            })?;
-            return Err(error);
-        }
-        self.status.reference_ticks = Some(pose);
+        self.persist_centered(path, io, joints, document, true)?;
         self.status.joint_calibrated = done;
         self.status.mirrored = mirrored;
-        self.status.settings = joints;
-        self.status.candidate = None;
-        self.status.saved = Some(path.display().to_string());
         Ok(())
     }
     pub(super) fn set_follow_limit<T: duck_control::RobotIo>(
@@ -394,8 +383,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.status.settings[0].direction, Some(1));
-        assert_eq!(c.status.settings[0].min_ticks, Some(0));
-        assert_eq!(c.status.settings[10].min_ticks, Some(1976));
+        assert_eq!(c.status.settings[0].min_ticks, Some(2048));
+        assert_eq!(c.status.settings[10].min_ticks, Some(2024));
         assert!(c.status.joint_calibrated[0] && c.status.joint_calibrated[10]);
     }
     #[test]
@@ -482,9 +471,10 @@ mod tests {
         .unwrap();
         assert_eq!(c.status.settings[0].direction, Some(1));
         let right = c.status.settings[10];
-        assert_eq!(right.min_ticks, Some(700));
-        assert_eq!(right.max_ticks, Some(1200));
-        assert_eq!(right.zero_ticks, Some(1000));
+        assert_eq!(right.min_ticks, Some(1748));
+        assert_eq!(right.max_ticks, Some(2248));
+        assert_eq!(right.zero_ticks, Some(2048));
+        assert_eq!(c.status.reference_ticks.unwrap()[10], 2048);
         assert!(c.status.mirrored[10]);
         assert!(c.status.joint_calibrated[0] && c.status.joint_calibrated[10]);
     }
@@ -507,7 +497,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(c.status.settings[2].zero_ticks.unwrap() > 2150);
+        assert_eq!(c.status.settings[2].zero_ticks, Some(2048));
+        assert!(c.status.settings[2].zero_ticks.unwrap() > c.status.settings[2].max_ticks.unwrap());
         assert!(reference_target(c.status.settings[2], DEFAULT_POSITION[2]).is_ok());
         assert!(c.status.settings[2].checked_target(2200).is_err());
     }

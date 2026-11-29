@@ -19,6 +19,11 @@ pub fn exchange<B: RegisterBus>(
                 return Err(error("joint IDs/order must match robot"));
             }
         }
+        let offsets: Vec<_> = joints
+            .iter()
+            .filter_map(|joint| joint.offset_ticks.map(|offset| (joint.id, offset)))
+            .collect();
+        super::offset::apply(bus, &offsets)?;
         *settings = *joints;
         return Ok(vec![]);
     }
@@ -124,6 +129,7 @@ pub fn exchange<B: RegisterBus>(
                 let p = bus.read(j.id, 21, 1)?[0];
                 Ok(JointReading {
                     id: j.id,
+                    offset_ticks: Some(super::offset::read_offset(bus, j.id)?),
                     ticks: Some(s.position_ticks),
                     torque: Some(torque),
                     p: Some(p),
@@ -171,13 +177,34 @@ fn identify<B: RegisterBus>(bus: &mut B, id: u8) -> Result<()> {
 pub struct CommissioningIo {
     bus: SerialBus,
     settings: [JointSetting; NUM_JOINTS],
+    offsets_ready: bool,
+    offsets_required: [bool; NUM_JOINTS],
 }
 impl CommissioningIo {
     pub fn open(port: &str) -> Result<Self> {
         Ok(Self {
             bus: SerialBus::open(port)?,
             settings: crate::servo_debug::settings(),
+            offsets_ready: true,
+            offsets_required: [false; NUM_JOINTS],
         })
+    }
+}
+impl CommissioningIo {
+    pub fn with_settings(bus: SerialBus, settings: [JointSetting; NUM_JOINTS]) -> Result<Self> {
+        let mut io = Self {
+            bus,
+            settings: crate::servo_debug::settings(),
+            offsets_ready: false,
+            offsets_required: settings.map(|j| j.offset_ticks.is_some()),
+        };
+        exchange(
+            &mut io.bus,
+            &mut io.settings,
+            &DeviceOp::Configure { joints: settings },
+        )?;
+        io.offsets_ready = true;
+        Ok(io)
     }
 }
 impl crate::RobotIo for CommissioningIo {
@@ -189,7 +216,20 @@ impl crate::RobotIo for CommissioningIo {
     }
 
     fn servo_debug(&mut self, op: &DeviceOp) -> Result<Vec<JointReading>> {
-        exchange(&mut self.bus, &mut self.settings, op)
+        if let DeviceOp::Configure { joints } = op {
+            self.offsets_ready = false;
+            super::offset::require_offsets(&mut self.offsets_required, joints)?;
+        }
+        if !self.offsets_ready && super::offset::can_move(op) {
+            return Err(error(
+                "position offset not verified; reapply calibration before motion",
+            ));
+        }
+        let result = exchange(&mut self.bus, &mut self.settings, op);
+        if result.is_ok() && matches!(op, DeviceOp::Configure { .. }) {
+            self.offsets_ready = true;
+        }
+        result
     }
     fn read(&mut self) -> Result<crate::Sensors> {
         Err(error("commissioning: normal control unavailable"))
