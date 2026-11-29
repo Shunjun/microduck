@@ -20,11 +20,13 @@ export interface Joint {
   min_ticks: number | null
   max_ticks: number | null
   zero_ticks: number | null
+  offset_ticks?: number | null
 }
 
 export interface Reading {
   id: number
   ticks: number | null
+  offset_ticks?: number | null
   p: number | null
   output_limit: number | null
   voltage: number | null

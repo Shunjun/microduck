@@ -15,6 +15,8 @@ pub struct FeetechIo<B = SerialBus> {
     pub(super) bus: FeetechBus<B>,
     config: Config,
     last_slow: Option<SlowSensors>,
+    offsets_ready: bool,
+    offsets_required: [bool; NUM_JOINTS],
 }
 impl FeetechIo<SerialBus> {
     pub fn open(path: &str, config: Config) -> Result<Self> {
@@ -23,13 +25,21 @@ impl FeetechIo<SerialBus> {
     }
 }
 impl<B: RegisterBus> FeetechIo<B> {
-    pub fn new(bus: B, config: Config) -> Result<Self> {
+    pub fn new(mut bus: B, config: Config) -> Result<Self> {
         config.validate()?;
+        let offsets: Vec<_> = config
+            .joints
+            .iter()
+            .filter_map(|j| j.offset_ticks.map(|offset| (j.id, offset)))
+            .collect();
+        super::offset::apply(&mut bus, &offsets)?;
         let ids = config.joints.iter().map(|joint| joint.id).collect();
         Ok(Self {
             bus: FeetechBus::new(bus, ids, config.imu_mount)?,
+            offsets_required: config.joints.each_ref().map(|j| j.offset_ticks.is_some()),
             config,
             last_slow: None,
+            offsets_ready: true,
         })
     }
 }
@@ -54,14 +64,23 @@ impl<B: RegisterBus> RobotIo for FeetechIo<B> {
             .map(|j| crate::servo_debug::JointSetting {
                 id: j.id,
                 zero_ticks: Some(j.zero_ticks),
+                offset_ticks: j.offset_ticks,
                 direction: Some(j.direction),
                 min_ticks: Some(j.min_ticks),
                 max_ticks: Some(j.max_ticks),
             });
+        if let crate::servo_debug::DeviceOp::Configure { joints } = op {
+            self.offsets_ready = false;
+            super::offset::require_offsets(&mut self.offsets_required, joints)?;
+        }
+        if !self.offsets_ready && super::offset::can_move(op) {
+            return Err(fail("position offset not verified"));
+        }
         let result = super::debug::exchange(&mut self.bus.bus, &mut joints, op)?;
         if matches!(op, crate::servo_debug::DeviceOp::Configure { .. }) {
             let mut next = self.config.clone();
             for (j, s) in next.joints.iter_mut().zip(joints) {
+                j.offset_ticks = s.offset_ticks;
                 j.zero_ticks = s
                     .zero_ticks
                     .ok_or_else(|| super::fail("zero is required"))?;
@@ -77,6 +96,9 @@ impl<B: RegisterBus> RobotIo for FeetechIo<B> {
             }
             next.validate()?;
             self.config = next;
+        }
+        if matches!(op, crate::servo_debug::DeviceOp::Configure { .. }) {
+            self.offsets_ready = true;
         }
         Ok(result)
     }
@@ -113,10 +135,16 @@ impl<B: RegisterBus> RobotIo for FeetechIo<B> {
         Ok(sensors)
     }
     fn write(&mut self, targets: &JointTargets) -> Result<()> {
+        if !self.offsets_ready {
+            return Err(fail("position offset not verified"));
+        }
         self.bus
             .write_positions(&self.config.joints, &targets.positions)
     }
     fn set_torque(&mut self, on: bool) -> Result<()> {
+        if on && !self.offsets_ready {
+            return Err(fail("position offset not verified"));
+        }
         self.bus.set_torque(on)
     }
     fn set_gain(&mut self, kp: u16) -> Result<()> {

@@ -18,6 +18,7 @@ use std::{
 use tokio::sync::oneshot;
 mod commissioning;
 mod follow;
+pub(crate) mod hardware_zero;
 
 // Output drive ceiling, not 25% of a measured shaft torque. SRAM only.
 const FOLLOW_OUTPUT_LIMIT: u16 = 250;
@@ -296,6 +297,9 @@ fn reference_target(setting: JointSetting, angle: f64) -> Result<f64, String> {
     setting.validate().map_err(|e| e.to_string())?;
     let joint = duck_control::feetech1910::JointCalibration {
         id: setting.id,
+        offset_ticks: setting
+            .offset_ticks
+            .filter(|_| setting.zero_ticks == Some(2048)),
         zero_ticks: setting.zero_ticks.ok_or("zero not calibrated")?,
         direction: setting.direction.ok_or("direction not configured")?,
         min_ticks: setting.min_ticks.ok_or("minimum limit not configured")?,
@@ -318,7 +322,11 @@ impl Controller {
     pub fn new(hub: &Hub) -> Self {
         Self {
             may_hold: false,
-            status: hub.status(),
+            status: Status::from_profile(
+                &hub.path,
+                hub.status().simulated,
+                hub.bootstrap.load(Ordering::Acquire),
+            ),
             started: Instant::now(),
             last_read: None,
             samples: VecDeque::new(),
@@ -815,36 +823,42 @@ impl Controller {
                         "save this joint's direction and limits before fine-tuning its zero".into(),
                     );
                 }
+                let original_saved = saved;
                 saved[i].zero_ticks = Some(ticks);
                 reference_target(saved[i], DEFAULT_POSITION[i])?;
-                // Only the selected saved zero changes. Other session edits are not persisted.
-                let mut joints = self.status.settings;
-                joints[i].zero_ticks = Some(ticks);
-                self.device(io, DeviceOp::Configure { joints })?;
-                if let Err(error) = save_settings(path, &saved, self.status.calibration_required) {
-                    self.device(
-                        io,
-                        DeviceOp::Configure {
-                            joints: self.status.settings,
-                        },
-                    )
-                    .map_err(|rollback| {
-                        format!("{error}; cannot restore session settings: {rollback}")
-                    })?;
-                    return Err(error);
+                // Preserve other unsaved session edits; only persist this joint's zero.
+                let previous = self.status.settings;
+                let document = settings_document(path, &saved)?;
+                self.persist_centered(path, io, saved, document, self.status.calibration_required)?;
+                let mut session = previous;
+                for n in 0..NUM_JOINTS {
+                    if n == i {
+                        session[n] = self.status.settings[n];
+                        continue;
+                    }
+                    let shift = self.status.settings[n]
+                        .zero_ticks
+                        .zip(original_saved[n].zero_ticks)
+                        .map(|(a, b)| a - b)
+                        .unwrap_or(0);
+                    session[n].zero_ticks = session[n].zero_ticks.map(|v| v + shift);
+                    session[n].min_ticks = session[n].min_ticks.map(|v| v + shift);
+                    session[n].max_ticks = session[n].max_ticks.map(|v| v + shift);
+                    session[n].offset_ticks = self.status.settings[n].offset_ticks;
                 }
-                self.status.settings = joints;
-                self.status.candidate = None;
-                self.status.saved = Some(path.display().to_string());
-                self.samples.clear();
-                self.target = None;
-                self.reset_follow();
+                self.device(io, DeviceOp::Configure { joints: session })?;
+                self.status.settings = session;
             }
             Request::Settings { joints } => {
                 if self.status.mode != Mode::Off {
                     return Err("unload before changing mechanical settings".into());
                 }
                 check_settings(&joints)?;
+                if joints.iter().zip(self.status.settings).any(|(new, old)| {
+                    new.offset_ticks != old.offset_ticks || new.zero_ticks != old.zero_ticks
+                }) {
+                    return Err("use the saved zero calibration operation to change a zero or hardware offset".into());
+                }
                 self.device(io, DeviceOp::Configure { joints })?;
                 self.status.settings = joints;
                 self.status.candidate = None;
@@ -1053,11 +1067,14 @@ impl Controller {
                     .status
                     .candidate
                     .ok_or("capture the standard pose first")?;
-                save_settings(path, &joints, self.status.calibration_required)?;
-                self.device(io, DeviceOp::Configure { joints })?;
-                self.status.settings = joints;
-                self.status.candidate = None;
-                self.status.saved = Some(path.display().to_string());
+                let document = settings_document(path, &joints)?;
+                self.persist_centered(
+                    path,
+                    io,
+                    joints,
+                    document,
+                    self.status.calibration_required,
+                )?;
             }
             Request::Enter | Request::Status => {}
         }
@@ -1076,6 +1093,7 @@ fn calibration_document(path: &Path) -> Result<Value, String> {
         Err(e) => Err(e.to_string()),
     }
 }
+#[cfg(test)]
 fn save_settings(
     path: &Path,
     joints: &[JointSetting; NUM_JOINTS],
@@ -1230,6 +1248,29 @@ mod workflow_tests {
         serde_json::from_value(json!({"op":"set_zero", "id":id, "ticks":ticks})).unwrap()
     }
     #[test]
+    fn ordinary_settings_cannot_bypass_durable_midpoint_calibration() {
+        let (_dir, h, mut c, mut io) = setup();
+        c.execute(&h.path, &mut io, Request::Enter).unwrap();
+        c.status.candidate = Some(c.status.settings);
+        c.execute(&h.path, &mut io, Request::Save).unwrap();
+        let original = std::fs::read(&h.path).unwrap();
+        let settings = c.status.settings;
+        for change_offset in [true, false] {
+            let mut draft = settings;
+            if change_offset {
+                draft[0].offset_ticks = Some(100)
+            } else {
+                draft[0].zero_ticks = Some(2050)
+            }
+            assert!(
+                c.execute(&h.path, &mut io, Request::Settings { joints: draft })
+                    .is_err()
+            );
+            assert_eq!(c.status.settings, settings);
+            assert_eq!(std::fs::read(&h.path).unwrap(), original);
+        }
+    }
+    #[test]
     fn individual_zero_rejects_subtick_reference_limit_before_saving() {
         let (_dir, h, mut c, mut io) = setup();
         c.status.settings[4].max_ticks = Some(2395);
@@ -1273,9 +1314,15 @@ mod workflow_tests {
             .unwrap();
         let saved: Value = serde_json::from_slice(&std::fs::read(&h.path).unwrap()).unwrap();
         let mut expected = before.clone();
-        expected["joints"][i]["zero_ticks"] = json!(2100);
+        for row in expected["joints"].as_array_mut().unwrap() {
+            row["offset_ticks"] = json!(0);
+        }
+        expected["joints"][i]["offset_ticks"] = json!(52);
+        expected["joints"][i]["min_ticks"] = json!(-52);
+        expected["joints"][i]["max_ticks"] = json!(4043);
         assert_eq!(saved, expected);
-        assert_eq!(c.status.settings[i].zero_ticks, Some(2100));
+        assert_eq!(c.status.settings[i].zero_ticks, Some(2048));
+        assert_eq!(c.status.settings[i].offset_ticks, Some(52));
         assert!(
             c.target.is_none(),
             "saving a zero must not command movement"
@@ -1304,7 +1351,7 @@ mod workflow_tests {
         )
         .unwrap();
         c.execute(&h.path, &mut io, Request::Home).unwrap();
-        let expected_target = 2100. + DEFAULT_POSITION[i] * 4096. / std::f64::consts::TAU;
+        let expected_target = 2048. + DEFAULT_POSITION[i] * 4096. / std::f64::consts::TAU;
         assert_eq!(c.target.unwrap()[i], expected_target);
     }
     #[test]
@@ -1376,7 +1423,8 @@ mod workflow_tests {
                 .is_err()
         );
         assert_eq!(std::fs::read(&h.path).unwrap(), original);
-        assert_eq!(c.status.settings[0].zero_ticks, Some(2100));
+        assert_eq!(c.status.settings[0].zero_ticks, Some(2048));
+        assert_eq!(c.status.settings[0].offset_ticks, Some(52));
     }
     #[test]
     fn mode_and_motion_require_entry_and_limits() {
@@ -1547,13 +1595,13 @@ mod workflow_tests {
         assert!(c.execute(&h.path, &mut io, Request::Capture).is_err());
     }
     #[test]
-    fn negative_capture_and_individual_zero_are_saved_without_wrapping() {
+    fn negative_capture_becomes_a_host_owned_midpoint_offset() {
         let (_d, h, mut c, mut io) = setup();
         c.execute(&h.path, &mut io, Request::Enter).unwrap();
         let mut pose = c.positions().unwrap();
         for (i, joint) in c.status.settings.iter_mut().enumerate() {
-            joint.min_ticks = Some(-32767);
-            joint.max_ticks = Some(32767);
+            joint.min_ticks = Some(-3000);
+            joint.max_ticks = Some(10000);
             pose[i] -= 2116; // The same reference pose, with encoder zero at -68.
         }
         for i in 0..10 {
@@ -1570,12 +1618,15 @@ mod workflow_tests {
         );
         c.execute(&h.path, &mut io, Request::Save).unwrap();
         let saved: Value = serde_json::from_slice(&std::fs::read(&h.path).unwrap()).unwrap();
-        assert_eq!(saved["joints"][0]["zero_ticks"], -68);
-        c.execute(&h.path, &mut io, set_zero(JOINT_IDS[0], -105))
+        assert_eq!(saved["joints"][0]["zero_ticks"], 2048);
+        assert_eq!(saved["joints"][0]["offset_ticks"], 1980);
+        c.execute(&h.path, &mut io, set_zero(JOINT_IDS[0], 2011))
             .unwrap();
         let saved: Value = serde_json::from_slice(&std::fs::read(&h.path).unwrap()).unwrap();
-        assert_eq!(saved["joints"][0]["zero_ticks"], -105);
-        assert_eq!(saved["joints"][1]["zero_ticks"], -68);
+        assert_eq!(saved["joints"][0]["zero_ticks"], 2048);
+        assert_eq!(saved["joints"][0]["offset_ticks"], 1943);
+        assert_eq!(saved["joints"][1]["zero_ticks"], 2048);
+        assert_eq!(saved["joints"][1]["offset_ticks"], 1980);
     }
     #[test]
     fn imu_calibration_is_independent_and_requires_fresh_stationary_samples() {

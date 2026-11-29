@@ -1,5 +1,5 @@
 //! HD1910 + IMU firmware-1.0.0 hardware driver entry point.
-//Compatible: independent Feetech backend; opening it performs read-only checks.
+//Compatible: independent Feetech backend; host-owned offsets are applied unloaded before motion.
 pub mod bus;
 pub mod config;
 pub mod debug;
@@ -7,6 +7,7 @@ mod diagnostics;
 mod driver;
 pub mod feedback;
 pub mod imu;
+pub mod offset;
 
 pub use bus::{Feedback, FeetechBus, RegisterBus, SerialBus};
 pub use config::{Config, JointCalibration};

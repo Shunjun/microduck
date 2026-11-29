@@ -1768,8 +1768,7 @@ async fn open_bus_waiting(bus: &params::Bus, state: &RobotState) -> Option<BusIo
         #[cfg(target_os = "linux")]
         if bus.driver == params::ServoDriver::Feetech1910 {
             let opened = if state.servo_debug.bootstrap.load(Ordering::Acquire) {
-                duck_control::feetech1910::debug::CommissioningIo::open(&bus.port)
-                    .map(|io| BusIo::Commissioning(Box::new(io)))
+                hardware::open_commissioning(&bus.port, &state.servo_debug.path)
             } else {
                 BusIo::open_feetech(&bus.port, &state.servo_debug.path)
             };

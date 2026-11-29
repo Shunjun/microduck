@@ -266,11 +266,11 @@ export function JointZeroControl({ session, index, onIndex }: JointEditorProps) 
     const value = Number(zero ?? j.zero_ticks)
     if (
       await confirm(
-        '保存 ' + labels[index] + ' 的软件零位？',
-        '仅更新此关节的编码器零位并备份原文件。需要回归时另行点击「回归零位」。',
+        '校准 ' + labels[index] + ' 的零位？',
+        '将输入位置设为 0°，对应舵机中位 2048。偏移保存在设备，启动时写入舵机；保存后保持卸力。',
       )
     )
-      if (await act(() => run('set_zero', { id: j.id, ticks: value }), '该关节软件零位已保存'))
+      if (await act(() => run('set_zero', { id: j.id, ticks: value }), '该关节中位偏移已保存并写入舵机'))
         setZero(null)
   }
   return (
@@ -282,14 +282,14 @@ export function JointZeroControl({ session, index, onIndex }: JointEditorProps) 
         options={jointDisplayOrder.map(i => [String(i), labels[i] + ' / ID ' + state!.settings[i].id])}
       />
       <TextField
-        label="软件零位（编码器计数）"
+        label="作为 0° 的位置（当前编码器计数）"
         disabled={zeroDisabled}
         type="number"
         min={POSITION_MIN_TICKS}
         max={POSITION_MAX_TICKS}
         value={zero ?? j.zero_ticks ?? ''}
         onChange={(e) => setZero(e.target.value)}
-        hint="先采集并保存标准姿态，再卸力逐颗微调。"
+        hint="先保存姿态标定并卸力。输入当前坐标中希望作为 0° 的读数，保存后该位置归中为 2048。"
       />
       <Button
         variant="outline"
