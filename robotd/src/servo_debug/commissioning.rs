@@ -3,11 +3,63 @@ use super::*;
 
 pub(super) struct JointEvidence {
     pub id: u8,
-    pub positive_ticks: i32,
-    pub negative_ticks: i32,
+    pub direction: Option<i8>,
+    pub direction_start_ticks: Option<i32>,
+    pub positive_ticks: Option<i32>,
+    pub negative_ticks: Option<i32>,
     pub min_ticks: i32,
     pub max_ticks: i32,
     pub mirror: bool,
+}
+
+fn direction_from_samples(
+    start: i32,
+    positive: Option<i32>,
+    negative: Option<i32>,
+) -> Result<i8, String> {
+    if !duck_control::servo_debug::valid_position(start) {
+        return Err("invalid direction start position".into());
+    }
+    let mut direction = None;
+    for (sample, expected) in [(positive, 1), (negative, -1)] {
+        let Some(ticks) = sample else { continue };
+        let delta = i64::from(ticks) - i64::from(start);
+        if !duck_control::servo_debug::valid_position(ticks) || delta.abs() < 8 {
+            return Err(
+                "move at least 8 encoder ticks within the safe range; no fixed angle is required"
+                    .into(),
+            );
+        }
+        let observed = delta.signum() as i8 * expected;
+        if direction.is_some_and(|previous| previous != observed) {
+            return Err("direction samples contradict each other; record them again".into());
+        }
+        direction = Some(observed);
+    }
+    direction.ok_or_else(|| "record either a positive or negative direction sample".into())
+}
+
+fn resolve_direction(
+    selected: Option<i8>,
+    start: Option<i32>,
+    positive: Option<i32>,
+    negative: Option<i32>,
+) -> Result<i8, String> {
+    if selected.is_some_and(|direction| direction != 1 && direction != -1) {
+        return Err("direction must be forward (+1) or reverse (-1)".into());
+    }
+    if positive.is_some() || negative.is_some() {
+        let observed = direction_from_samples(
+            start.ok_or("record a direction start first")?,
+            positive,
+            negative,
+        )?;
+        if selected.is_some_and(|direction| direction != observed) {
+            return Err("selected direction contradicts the recorded samples".into());
+        }
+        return Ok(observed);
+    }
+    selected.ok_or_else(|| "select a direction or record two positions".into())
 }
 
 impl Controller {
@@ -70,6 +122,8 @@ impl Controller {
     ) -> Result<(), String> {
         let JointEvidence {
             id,
+            direction,
+            direction_start_ticks,
             positive_ticks,
             negative_ticks,
             min_ticks,
@@ -87,32 +141,23 @@ impl Controller {
             .iter()
             .position(|j| *j == id)
             .ok_or("unknown joint")?;
-        let positive = i64::from(positive_ticks) - i64::from(pose[i]);
-        let negative = i64::from(negative_ticks) - i64::from(pose[i]);
-        let demonstration = if i == 9 { 5. } else { 10. };
-        let minimum = demonstration * 0.4 * 4096. / 360.;
-        let maximum = demonstration * 2. * 4096. / 360.;
-        if positive.signum() == negative.signum()
-            || !(minimum..=maximum).contains(&(positive.abs() as f64))
-            || !(minimum..=maximum).contains(&(negative.abs() as f64))
-        {
-            return Err(format!(
-                "servo {id}: record opposite rotations matching the model demonstration"
-            ));
-        }
-        if [positive_ticks, negative_ticks, min_ticks, max_ticks]
+        let direction = resolve_direction(
+            direction,
+            direction_start_ticks,
+            positive_ticks,
+            negative_ticks,
+        )
+        .map_err(|e| format!("servo {id}: {e}"))?;
+        if [min_ticks, max_ticks]
             .iter()
             .any(|v| !duck_control::servo_debug::valid_position(*v))
             || min_ticks >= max_ticks
-            || [pose[i], positive_ticks, negative_ticks]
-                .iter()
-                .any(|v| !(min_ticks..=max_ticks).contains(v))
+            || !(min_ticks..=max_ticks).contains(&pose[i])
         {
             return Err(format!(
-                "servo {id}: endpoints must contain the reference and both direction samples"
+                "servo {id}: distinct endpoints must contain the standard reference"
             ));
         }
-        let direction = positive.signum() as i8;
         let mut joints = self.status.settings;
         joints[i] = JointSetting {
             id,
@@ -214,7 +259,7 @@ impl Controller {
                     io,
                     DeviceOp::OutputLimit {
                         id,
-                        limit: original.min(limit),
+                        limit: self.follow_cap(i, limit)?.min(original),
                     },
                 )?;
             }
@@ -238,6 +283,150 @@ mod tests {
         let mut io = Safety::new(FakeIo::new(), SafetyConfig::default());
         c.execute(&hub.path, &mut io, Request::Enter).unwrap();
         (dir, hub, c, io)
+    }
+    #[test]
+    fn direction_accepts_one_small_safe_side_and_rejects_noise_or_conflicts() {
+        assert_eq!(direction_from_samples(0, Some(8), None).unwrap(), 1);
+        assert_eq!(direction_from_samples(32767, None, Some(32759)).unwrap(), 1);
+        assert_eq!(direction_from_samples(100, None, Some(108)).unwrap(), -1);
+        assert!(direction_from_samples(100, Some(107), None).is_err());
+        assert!(direction_from_samples(100, Some(108), Some(109)).is_err());
+        assert!(direction_from_samples(100, None, None).is_err());
+    }
+    #[test]
+    fn direction_pair_can_start_away_from_the_standard_pose() {
+        let (_dir, h, mut c, mut io) = prepare();
+        c.status.reference_ticks = Some([2000; NUM_JOINTS]);
+        c.execute(
+            &h.path,
+            &mut io,
+            Request::JointCalibration {
+                id: JOINT_IDS[0],
+                direction: None,
+                direction_start_ticks: Some(2100),
+                positive_ticks: Some(2092),
+                negative_ticks: None,
+                min_ticks: 1900,
+                max_ticks: 2200,
+                mirror: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(c.status.settings[0].direction, Some(-1));
+    }
+    #[test]
+    fn manual_direction_can_save_without_direction_samples_and_mirror() {
+        let (_dir, h, mut c, mut io) = prepare();
+        c.status.reference_ticks = Some([2048; NUM_JOINTS]);
+        c.execute(
+            &h.path,
+            &mut io,
+            Request::JointCalibration {
+                id: JOINT_IDS[0],
+                direction: Some(-1),
+                direction_start_ticks: None,
+                positive_ticks: None,
+                negative_ticks: None,
+                min_ticks: 1864,
+                max_ticks: 2187,
+                mirror: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(c.status.settings[0].direction, Some(-1));
+        assert!(c.status.joint_calibrated[10] && c.status.mirrored[10]);
+    }
+    #[test]
+    fn explicit_direction_rejects_unknown_values_and_conflicting_samples() {
+        assert!(resolve_direction(Some(0), None, None, None).is_err());
+        assert!(resolve_direction(Some(2), None, None, None).is_err());
+        assert!(resolve_direction(None, None, None, None).is_err());
+        assert!(resolve_direction(None, None, Some(2108), None).is_err());
+        assert!(resolve_direction(Some(-1), Some(2100), Some(2108), None).is_err());
+        assert_eq!(
+            resolve_direction(Some(1), Some(2100), Some(2108), None).unwrap(),
+            1
+        );
+    }
+    #[test]
+    fn final_safe_limits_do_not_need_to_include_direction_samples() {
+        let (_dir, h, mut c, mut io) = prepare();
+        c.status.reference_ticks = Some([2048; NUM_JOINTS]);
+        c.execute(
+            &h.path,
+            &mut io,
+            Request::JointCalibration {
+                id: JOINT_IDS[0],
+                direction: None,
+                direction_start_ticks: Some(2300),
+                positive_ticks: Some(2308),
+                negative_ticks: None,
+                min_ticks: 1864,
+                max_ticks: 2187,
+                mirror: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(c.status.settings[0].direction, Some(1));
+        assert_eq!(c.status.settings[0].min_ticks, Some(1864));
+        assert_eq!(c.status.settings[0].max_ticks, Some(2187));
+        assert!(c.status.settings[0].checked_target(2308).is_err());
+    }
+    #[test]
+    fn single_side_at_internal_boundary_can_save_direction_and_endpoints() {
+        let (_dir, h, mut c, mut io) = prepare();
+        let mut pose = [2000; NUM_JOINTS];
+        pose[0] = 0;
+        c.status.reference_ticks = Some(pose);
+        c.execute(
+            &h.path,
+            &mut io,
+            Request::JointCalibration {
+                id: JOINT_IDS[0],
+                direction: None,
+                direction_start_ticks: Some(0),
+                positive_ticks: Some(8),
+                negative_ticks: None,
+                min_ticks: 0,
+                max_ticks: 24,
+                mirror: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(c.status.settings[0].direction, Some(1));
+        assert_eq!(c.status.settings[0].min_ticks, Some(0));
+        assert_eq!(c.status.settings[10].min_ticks, Some(1976));
+        assert!(c.status.joint_calibrated[0] && c.status.joint_calibrated[10]);
+    }
+    #[test]
+    fn manual_simulated_reading_is_fake_only_and_does_not_need_limits() {
+        let (_dir, h, mut c, mut io) = prepare();
+        assert!(c.status.settings[0].min_ticks.is_none());
+        c.execute(
+            &h.path,
+            &mut io,
+            Request::SimulatePosition {
+                id: JOINT_IDS[0],
+                ticks: 2056,
+            },
+        )
+        .unwrap();
+        assert_eq!(c.status.readings[0].ticks, Some(2056));
+        assert_eq!(c.status.readings[0].torque, Some(false));
+        c.status.simulated = false;
+        assert!(
+            c.execute(
+                &h.path,
+                &mut io,
+                Request::SimulatePosition {
+                    id: JOINT_IDS[0],
+                    ticks: 2100
+                }
+            )
+            .is_err()
+        );
+        c.device(&mut io, DeviceOp::Read).unwrap();
+        assert_eq!(c.status.readings[0].ticks, Some(2056));
     }
     #[test]
     fn first_pose_can_be_followed_and_saved_before_any_direction_or_limit() {
@@ -281,8 +470,10 @@ mod tests {
             &mut io,
             Request::JointCalibration {
                 id: JOINT_IDS[0],
-                positive_ticks: 2114,
-                negative_ticks: 1886,
+                direction: None,
+                direction_start_ticks: Some(2000),
+                positive_ticks: Some(2114),
+                negative_ticks: Some(1886),
                 min_ticks: 1800,
                 max_ticks: 2300,
                 mirror: true,
@@ -306,8 +497,10 @@ mod tests {
             &mut io,
             Request::JointCalibration {
                 id: JOINT_IDS[2],
-                positive_ticks: 2090,
-                negative_ticks: 1910,
+                direction: None,
+                direction_start_ticks: Some(2000),
+                positive_ticks: Some(2090),
+                negative_ticks: Some(1910),
                 min_ticks: 1850,
                 max_ticks: 2150,
                 mirror: true,
@@ -328,8 +521,10 @@ mod tests {
                 &mut io,
                 Request::JointCalibration {
                     id: JOINT_IDS[0],
-                    positive_ticks: 2114,
-                    negative_ticks: 2130,
+                    direction: None,
+                    direction_start_ticks: Some(2000),
+                    positive_ticks: Some(2114),
+                    negative_ticks: Some(2130),
                     min_ticks: 1700,
                     max_ticks: 2400,
                     mirror: false,

@@ -1,6 +1,37 @@
-import type { DebugState } from './model'
+import type { DebugState, Hardware } from './model'
+
+export function debugModeRequest(mode: DebugState['mode'], draft: string, currentP: number) {
+  // An unfinished gain input must never prevent unloading.
+  if (mode === 'off') return { mode, p: currentP }
+  const p = Number(draft)
+  if (!draft.trim() || !Number.isInteger(p) || p < 0 || p > 254)
+    throw Error('P 请输入 0～254 的整数')
+  return { mode, p }
+}
+
+interface SerialVerification {
+  save: () => Promise<void>
+  hardware: () => Promise<Hardware>
+  probe: () => Promise<DebugState>
+  wait?: () => Promise<void>
+}
+export async function saveAndVerifyPort({ save, hardware, probe, wait = () => new Promise(resolve => setTimeout(resolve, 100)) }: SerialVerification) {
+  await save()
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const info = await hardware()
+    if (info.restart_required) throw Error('配置已保存，请重启 robotd 使新驱动生效后再验证')
+    if (info.bus_status !== 'reconfiguring') {
+      const count = servoResponseCount(await probe())
+      if (!count) throw Error('配置已保存，但此串口没有读到有效舵机，请检查驱动、串口、波特率和供电')
+      return { info, count }
+    }
+    await wait()
+  }
+  throw Error('配置已保存，串口仍在重连，请稍后重试')
+}
 
 export const demoDegrees = (index: number) => index === 9 ? 5 : 10
+export const DIRECTION_MIN_TICKS = 8
 export function servoResponseCount(state: Pick<DebugState, 'readings'> | null) {
   return state?.readings.filter(r => Number.isInteger(r.ticks) && !r.error).length ?? 0
 }
@@ -8,12 +39,15 @@ export function referenceOffsetDegrees(ticks: number | null | undefined, referen
   if (ticks == null || reference == null || (direction !== 1 && direction !== -1)) return null
   return ((ticks - reference) * direction * 360) / 4096
 }
-export function observedDirection(reference: number, positive: number | undefined, negative: number | undefined, index = 0) {
-  if (positive == null || negative == null) return null
-  const p = positive - reference, n = negative - reference
-  const step = demoDegrees(index) * 4096 / 360
-  if (Math.sign(p) === Math.sign(n) || [p, n].some(v => Math.abs(v) < step * .4 || Math.abs(v) > step * 2)) return null
-  return p > 0 ? 1 : -1
+export function observedDirection(start: number | undefined, positive: number | undefined, negative: number | undefined) {
+  if (start == null || !Number.isInteger(start) || start < -32767 || start > 32767) return null
+  const signs: number[] = []
+  for (const [sample, expected] of [[positive, 1], [negative, -1]] as const) {
+    if (sample == null) continue
+    if (!Number.isInteger(sample) || sample < -32767 || sample > 32767 || Math.abs(sample-start) < DIRECTION_MIN_TICKS) return null
+    signs.push(Math.sign(sample-start) * expected)
+  }
+  return signs.length && signs.every(sign => sign === signs[0]) ? signs[0] : null
 }
 export function demoPose(reference: number[], index: number, fraction: number) {
   const result = [...reference]
@@ -22,4 +56,21 @@ export function demoPose(reference: number[], index: number, fraction: number) {
 }
 export function guidedJointsReady(state: DebugState | null) {
   return !!state && state.joint_calibrated.length === 15 && state.joint_calibrated.every(Boolean)
+}
+
+export function validGuidedEndpoints(first: number | undefined, second: number | undefined, reference: number) {
+  if (first == null || second == null) return false
+  if (![first, second, reference].every(v => Number.isInteger(v) && v >= -32767 && v <= 32767)) return false
+  return first !== second && reference >= Math.min(first, second) && reference <= Math.max(first, second)
+}
+
+interface ReferenceStepActions {
+  enter?: () => Promise<unknown>
+  follow: () => Promise<unknown>
+  advance: () => void
+}
+export async function startReferenceStep({ enter, follow, advance }: ReferenceStepActions) {
+  await enter?.()
+  await follow()
+  advance()
 }

@@ -70,9 +70,25 @@ pub struct JointReading {
     pub voltage: Option<f64>,
     pub temperature: Option<u8>,
     pub current_raw: Option<u16>,
+    /// FT feedback: low 10 bits are magnitude in 0.1%, bit 10 is direction.
+    pub load_raw: Option<u16>,
     pub error: Option<String>,
 }
 impl JointReading {
+    pub fn load_percent(&self) -> Result<f64> {
+        let raw = self
+            .load_raw
+            .ok_or_else(|| error("load feedback unavailable"))?;
+        if raw & !0x7ff != 0 || raw & 0x3ff > 1000 {
+            return Err(error("invalid load feedback"));
+        }
+        let magnitude = f64::from(raw & 0x3ff) / 10.;
+        Ok(if raw & 0x400 != 0 {
+            -magnitude
+        } else {
+            magnitude
+        })
+    }
     pub fn missing(id: u8, reason: String) -> Self {
         Self {
             id,
@@ -83,7 +99,26 @@ impl JointReading {
             voltage: None,
             temperature: None,
             current_raw: None,
+            load_raw: None,
             error: Some(reason),
+        }
+    }
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+    #[test]
+    fn load_is_direction_bit_ten_and_tenths_of_percent_not_current_or_torque() {
+        let mut r = JointReading::missing(20, "test".into());
+        assert!(r.load_percent().is_err());
+        for (raw, expected) in [(100, 10.), (0x464, -10.), (1000, 100.), (0x400, 0.)] {
+            r.load_raw = Some(raw);
+            assert_eq!(r.load_percent().unwrap(), expected);
+        }
+        for raw in [1001, 0x800, 0xffff] {
+            r.load_raw = Some(raw);
+            assert!(r.load_percent().is_err());
         }
     }
 }
@@ -220,6 +255,7 @@ impl Default for SimDevice {
                 voltage: Some(7.4),
                 temperature: Some(30),
                 current_raw: Some(0),
+                load_raw: Some(0),
                 error: None,
             })
             .collect();
@@ -227,6 +263,18 @@ impl Default for SimDevice {
     }
 }
 impl SimDevice {
+    pub fn simulate_position(&mut self, id: u8, ticks: i32) -> Result<()> {
+        if !valid_position(ticks) {
+            return Err(error("simulated position outside signed register range"));
+        }
+        let reading = self
+            .readings
+            .iter_mut()
+            .find(|r| r.id == id)
+            .ok_or_else(|| error("unknown joint"))?;
+        reading.ticks = Some(ticks);
+        Ok(())
+    }
     pub fn execute(&mut self, op: &DeviceOp) -> Result<Vec<JointReading>> {
         match op {
             DeviceOp::Configure { joints } => {

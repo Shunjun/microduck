@@ -2,6 +2,7 @@
 //Compatible: HD1910 and IMU firmware-1.0.0 packet handling.
 use super::{
     config::{JointCalibration, validate_ids},
+    diagnostics::Diagnostics,
     fail,
     feedback::ServoFeedback,
     imu::{IMU_ID, ImuDiagnostics, ImuV1},
@@ -21,6 +22,7 @@ pub trait RegisterBus {
 pub struct SerialBus {
     pub(super) port: Box<dyn serialport::SerialPort>,
     pub(super) protocol: DynamixelProtocolHandler,
+    pub(super) diagnostics: Diagnostics,
 }
 impl SerialBus {
     pub fn open(path: &str) -> Result<Self> {
@@ -36,6 +38,7 @@ impl SerialBus {
         Ok(Self {
             port,
             protocol: DynamixelProtocolHandler::v1(),
+            diagnostics: Diagnostics::default(),
         })
     }
 }
@@ -44,7 +47,23 @@ impl RegisterBus for SerialBus {
         let (bytes, status) = self
             .protocol
             .read_with_error(self.port.as_mut(), id, address, length)
-            .map_err(|e| fail(e.to_string()))?;
+            .map_err(|e| {
+                self.diagnostics.observe(
+                    id,
+                    address,
+                    length,
+                    Err(&e.to_string()),
+                    std::time::Instant::now(),
+                );
+                fail(e.to_string())
+            })?;
+        self.diagnostics.observe(
+            id,
+            address,
+            length,
+            Ok((status.byte(), &bytes)),
+            std::time::Instant::now(),
+        );
         if !status.is_ok() {
             return Err(fail(format!("device {id}: status 0x{:02x}", status.byte())));
         }
@@ -57,7 +76,18 @@ impl RegisterBus for SerialBus {
         let replies = self
             .protocol
             .sync_read_with_error(self.port.as_mut(), ids, address, length)
-            .map_err(|e| fail(e.to_string()))?;
+            .map_err(|e| {
+                for &id in ids {
+                    self.diagnostics.observe(
+                        id,
+                        address,
+                        length,
+                        Err(&e.to_string()),
+                        std::time::Instant::now(),
+                    );
+                }
+                fail(e.to_string())
+            })?;
         if replies.len() != ids.len() {
             return Err(fail("missing FT sync-read response"));
         }
@@ -65,6 +95,13 @@ impl RegisterBus for SerialBus {
             .into_iter()
             .zip(ids)
             .map(|((bytes, status), id)| {
+                self.diagnostics.observe(
+                    *id,
+                    address,
+                    length,
+                    Ok((status.byte(), &bytes)),
+                    std::time::Instant::now(),
+                );
                 if !status.is_ok() {
                     return Err(fail(format!("device {id}: status 0x{:02x}", status.byte())));
                 }

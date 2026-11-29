@@ -188,6 +188,9 @@ impl<T: RobotIo> Safety<T> {
     pub fn debug_set_imu_mount(&mut self, mount: [f64; 4]) -> Result<(), IoError> {
         self.io.debug_set_imu_mount(mount)
     }
+    pub fn simulate_servo_position(&mut self, id: u8, ticks: i32) -> Result<(), IoError> {
+        self.io.simulate_servo_position(id, ticks)
+    }
     pub fn servo_debug(
         &mut self,
         op: &crate::servo_debug::DeviceOp,

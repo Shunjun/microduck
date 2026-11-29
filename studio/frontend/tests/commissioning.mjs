@@ -1,6 +1,40 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { servoResponseCount, referenceOffsetDegrees, observedDirection, demoPose, demoDegrees } from '../src/lib/commissioning.ts'
+import { servoResponseCount, referenceOffsetDegrees, observedDirection, demoPose, demoDegrees, saveAndVerifyPort, debugModeRequest } from '../src/lib/commissioning.ts'
+
+test('numeric debug P validates before enabling while unload ignores an unfinished P draft', () => {
+  assert.deepEqual(debugModeRequest('follow', '8', 20), { mode: 'follow', p: 8 })
+  assert.deepEqual(debugModeRequest('off', '', 6), { mode: 'off', p: 6 })
+  assert.deepEqual(debugModeRequest('off', '999', 6), { mode: 'off', p: 6 })
+  for (const p of ['', ' ', '-1', '255', '1.5', 'NaN'])
+    assert.throws(() => debugModeRequest('hold', p, 20), /0.*254/)
+})
+
+test('one action saves hardware, waits for reconnect, then probes and returns only the servo count', async () => {
+  const calls = []
+  let reads = 0
+  const result = await saveAndVerifyPort({
+    save: async () => { calls.push('save') },
+    hardware: async () => { calls.push('hardware'); return { bus_status: ++reads === 1 ? 'reconfiguring' : 'waiting', restart_required: false } },
+    wait: async () => { calls.push('wait') },
+    probe: async () => { calls.push('probe'); return { readings: [{ ticks: 12, error: null }, { ticks: null, error: 'timeout' }] } },
+  })
+  assert.equal(result.count, 1)
+  assert.deepEqual(calls, ['save', 'hardware', 'wait', 'hardware', 'probe'])
+})
+test('failed save, pending restart and zero responding servos never verify a port', async () => {
+  let probes = 0
+  const input = {
+    save: async () => {}, hardware: async () => ({ restart_required: false, bus_status: 'ready' }),
+    probe: async () => { probes++; return { readings: [] } }, wait: async () => {},
+  }
+  await assert.rejects(saveAndVerifyPort({ ...input, save: async () => { throw Error('save failed') } }), /save failed/)
+  await assert.rejects(saveAndVerifyPort({ ...input, hardware: async () => ({ restart_required: true }) }), /重启/)
+  assert.equal(probes, 0)
+  await assert.rejects(saveAndVerifyPort(input), /没有读到有效舵机/)
+  await assert.rejects(saveAndVerifyPort({ ...input, hardware: async () => ({ bus_status: 'reconfiguring' }) }), /重连/)
+  assert.equal(probes, 1)
+})
 
 test('serial validation accepts a servo response without requiring normal policy readiness or all 15 servos', () => {
   assert.equal(servoResponseCount({ readings: [{ id: 20, ticks: 0, error: null }] }), 1)
@@ -8,11 +42,20 @@ test('serial validation accepts a servo response without requiring normal policy
   assert.equal(servoResponseCount({ readings: [{ id: 20, ticks: 10, error: 'fault' }] }), 0)
   assert.equal(servoResponseCount(null), 0)
 })
-test('direction needs opposite observations and rejects tiny/noisy or implausibly large movements', () => {
+test('direction accepts either safe side without requiring ten degrees and rejects noise or conflicting evidence', () => {
   assert.equal(observedDirection(2000, 2114, 1886), 1)
   assert.equal(observedDirection(2000, 1886, 2114), -1)
-  for (const points of [[2114, 2130], [2001, 1999], [3000, 1000]])
+  assert.equal(observedDirection(2000, 2008, undefined), 1)
+  assert.equal(observedDirection(2000, undefined, 1992), 1)
+  assert.equal(observedDirection(2000, undefined, 2008), -1)
+  assert.equal(observedDirection(0, 8, undefined), 1)
+  assert.equal(observedDirection(32767, undefined, 32759), 1)
+  for (const points of [[2114, 2130], [2001, 1999], [2007, undefined], [undefined, undefined], [NaN, undefined]])
     assert.equal(observedDirection(2000, ...points), null)
+})
+test('direction uses the captured start even when both samples are on the same side of zero', () => {
+  assert.equal(observedDirection(2100, 2092, undefined), -1)
+  assert.equal(observedDirection(1900, 1908, undefined), 1)
 })
 test('angle annotation is relative to the saved pose and does not guess a missing direction', () => {
   assert.equal(referenceOffsetDegrees(2050, 1026, -1), -90)
@@ -27,4 +70,53 @@ test('model demonstration changes only the selected virtual joint and leaves the
   assert.equal(pose[2], .2)
   assert.equal(reference[3], .2)
   assert.equal(demoDegrees(9), 5)
+})
+
+test('guided calibration visits mouth to neck and one leg; the display retains both legs', async () => {
+  const { jointDisplayOrder, guidedJointOrder, labels, nextGuidedJoint } = await import('../src/lib/motion.ts')
+  assert.deepEqual(jointDisplayOrder.map(i => labels[i]), [
+    '嘴部', '头部侧摆', '头部偏航', '头部俯仰', '颈部俯仰',
+    '左髋偏航', '左髋侧摆', '左髋俯仰', '左膝', '左踝',
+    '右髋偏航', '右髋侧摆', '右髋俯仰', '右膝', '右踝',
+  ])
+  assert.equal(new Set(jointDisplayOrder).size, 15)
+  assert.deepEqual(guidedJointOrder, [9, 8, 7, 6, 5, 0, 1, 2, 3, 4])
+  assert.deepEqual(guidedJointOrder.slice(1), guidedJointOrder.slice(0, -1).map(nextGuidedJoint))
+  assert.equal(nextGuidedJoint(4), null)
+  assert.equal(nextGuidedJoint(10), null)
+  assert.equal(nextGuidedJoint(14), null)
+  assert.equal(nextGuidedJoint(-1), null)
+})
+
+test('safe limits include the standard pose without depending on old direction samples', async () => {
+  const { validGuidedEndpoints } = await import('../src/lib/commissioning.ts')
+  assert.equal(validGuidedEndpoints(1864, 2187, 2048), true)
+  assert.equal(validGuidedEndpoints(2187, 1864, 2048), true)
+  assert.equal(validGuidedEndpoints(1864, 2187, 1864), true)
+  assert.equal(validGuidedEndpoints(2048, 2048, 2048), false)
+  assert.equal(validGuidedEndpoints(1864, 2000, 2048), false)
+  assert.equal(validGuidedEndpoints(undefined, 2187, 2048), false)
+  assert.equal(validGuidedEndpoints(-32768, 2187, 2048), false)
+})
+
+test('reference step advances only after enter and follow both succeed', async () => {
+  const { startReferenceStep } = await import('../src/lib/commissioning.ts')
+  for (const failure of ['enter', 'follow', null]) {
+    const calls = []
+    const actions = {
+      enter: async () => { calls.push('enter'); if (failure === 'enter') throw Error('enter failed') },
+      follow: async () => { calls.push('follow'); if (failure === 'follow') throw Error('follow failed') },
+      advance: () => calls.push('advance'),
+    }
+    if (failure) {
+      await assert.rejects(startReferenceStep(actions), /failed/)
+      assert.equal(calls.includes('advance'), false)
+    } else {
+      await startReferenceStep(actions)
+      assert.deepEqual(calls, ['enter', 'follow', 'advance'])
+    }
+  }
+  const calls = []
+  await startReferenceStep({ follow: async () => calls.push('follow'), advance: () => calls.push('advance') })
+  assert.deepEqual(calls, ['follow', 'advance'])
 })

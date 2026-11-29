@@ -681,7 +681,11 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// API 74 carries signed FT-SCS position/zero/limit ticks in robot.servoDebug.
 /// API 75 reports motor output ceilings for low-output servo follow.
 /// API 76 adds reference-first guided commissioning and live follow output limits.
-pub const API_VERSION: u32 = 76;
+/// API 77 adds raw load feedback and per-joint soft-follow state.
+/// API 78 allows single-sided direction evidence and fake-only manual joint input.
+/// API 79 separates the captured direction start from the standard pose.
+/// API 80 accepts an explicit commissioning direction without measured direction samples.
+pub const API_VERSION: u32 = 80;
 
 /// The observation width every policy this robot family runs is built against.
 ///

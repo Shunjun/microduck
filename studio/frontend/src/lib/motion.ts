@@ -62,3 +62,14 @@ export const labels = [
 export function isFeedbackFresh(connected: boolean, hasFrame: boolean, ageMs: number) {
   return connected && hasFrame && ageMs >= 0 && ageMs < 1500
 }
+
+// Display order only; joint indices still match model poses and the motor protocol.
+export const jointDisplayOrder = [9, 8, 7, 6, 5, 0, 1, 2, 3, 4, 10, 11, 12, 13, 14] as const
+
+// Right-leg calibration is derived from the left leg; it remains manually selectable.
+export const guidedJointOrder = [9, 8, 7, 6, 5, 0, 1, 2, 3, 4] as const
+
+export function nextGuidedJoint(index: number): number | null {
+  const position = guidedJointOrder.findIndex(joint => joint === index)
+  return position >= 0 ? guidedJointOrder[position + 1] ?? null : null
+}

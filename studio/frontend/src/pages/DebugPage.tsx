@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Skeleton } from '@/components/ui/skeleton'
-import { Heading, Panel, useFeedback } from '@/components/StudioUI'
+import { Heading, useFeedback } from '@/components/StudioUI'
 import {
   CalibrationPose,
   DebugNotices,
@@ -10,7 +10,6 @@ import {
   ImuCalibration,
   JointEditor,
   JointTable,
-  Modes,
 } from '@/components/DebugControls'
 import { PoseView } from '@/components/PoseView'
 import { debugPose } from '@/lib/calibration'
@@ -73,19 +72,8 @@ export function DebugPage({
                 <ImuCalibration session={session} />
               </>
             ) : (
-              <div className="grid gap-4 lg:grid-cols-[1.2fr_1fr]">
-                <div className="flex min-h-80">
-                  <PoseView angles={pose?.angles} label={pose?.label || '等待读数'} />
-                </div>
-                <Panel
-                  title="保持控制"
-                  description={
-                    '当前模式 · ' +
-                    { off: '卸力', hold: '固定保持', follow: '柔顺跟随' }[state.mode]
-                  }
-                >
-                  <Modes session={session} />
-                </Panel>
+              <div className="flex min-h-80">
+                <PoseView angles={pose?.angles} label={pose?.label || '等待读数'} />
               </div>
             ))}
           {!settingsOnly && state.settings[selected] && (

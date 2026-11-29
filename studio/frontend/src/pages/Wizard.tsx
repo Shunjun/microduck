@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ArrowLeft, ArrowRight } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { FieldGroup } from '@/components/ui/field'
@@ -6,11 +6,11 @@ import { Badge } from '@/components/ui/badge'
 import {
   DebugNotices,
   DebugToolbar,
-  Modes,
   ImuCalibration,
   JointTable,
 } from '@/components/DebugControls'
 import { HardwareForm } from '@/components/HardwareForm'
+import type { SettingsSectionHandle } from '@/components/HardwareSettings'
 import { Heading, Panel, Problem, TextField, useFeedback } from '@/components/StudioUI'
 import {
   canStartServoCheck,
@@ -19,11 +19,13 @@ import {
   reusableImu,
 } from '@/lib/calibration'
 import { useDebug, type DebugSession } from '@/lib/session'
+import { robot } from '@/lib/api'
 import type { Hardware } from '@/lib/model'
 import { JointGuide, ReferenceCapture } from '@/components/CommissioningSteps'
-import { guidedJointsReady, servoResponseCount } from '@/lib/commissioning'
+import { guidedJointsReady, servoResponseCount, saveAndVerifyPort, startReferenceStep } from '@/lib/commissioning'
 
 const steps = ['串口验证', '标准零点', '方向与限位', '身体 IMU', '检查并完成']
+const serialKey = (info: Hardware | null) => info ? JSON.stringify([info.configured_driver, info.configured_port, info.active_driver, info.effective_port]) : ''
 
 function UnitSettings({ session }: { session: DebugSession }) {
   const { state, busy, run } = session
@@ -90,23 +92,45 @@ export function Wizard({ info, refresh, done }: WizardProps) {
   const [step, setStep] = useState(0)
   const [hardwarePending, setHardwarePending] = useState(false)
   const [verifiedAt, setVerifiedAt] = useState(0)
+  const [verifiedFor, setVerifiedFor] = useState('')
+  const [verifying, setVerifying] = useState(false)
+  const hardware = useRef<SettingsSectionHandle>(null)
   const [imuSaved, setImuSaved] = useState(false)
   const [finishing, setFinishing] = useState(false)
   const [finishError, setFinishError] = useState('')
-  useEffect(() => { setVerifiedAt(0); setStep(0) }, [info?.effective_port, info?.active_driver])
+  useEffect(() => { setStep(0) }, [info?.effective_port, info?.active_driver])
   const count = servoResponseCount(state)
-  const verified = verifiedAt > 0 && count > 0 && (session.fresh || Date.now() - verifiedAt < 30000)
-  const serialReady = canStartServoCheck(info) && !hardwarePending
+  const verified = !hardwarePending && verifiedFor === serialKey(info) && verifiedAt > 0 && count > 0 && (session.fresh || Date.now() - verifiedAt < 30000)
+  const serialReady = canStartServoCheck(info) && !hardwarePending && !verifying
   const problems = state ? finishProblems(state) : ['等待读取标定状态。']
   const allowed = [serialReady && verified, !!state?.reference_ticks,
     guidedJointsReady(state) && !!state && reusablePose(state), imuSaved && !!state && reusableImu(state)]
+  async function saveAndVerify() {
+    setVerifying(true)
+    setVerifiedAt(0)
+    try {
+      await act(async () => {
+        if (!hardware.current) throw Error('硬件配置尚未读取完成')
+        const result = await saveAndVerifyPort({
+          save: hardware.current.prepareSave(),
+          hardware: () => robot.request<Hardware>('robot.hardware'),
+          probe: () => run('probe'),
+        })
+        setVerifiedFor(serialKey(result.info))
+        setVerifiedAt(Date.now())
+      }, '配置已保存，串口验证通过')
+    } finally {
+      await refresh()
+      setVerifying(false)
+    }
+  }
   async function next() {
     if (step === 0) {
-      setStep(1)
-      await act(async () => {
-        if (!state?.active) await run('enter')
-        await run('mode', { mode: 'follow', p: state?.p ?? 20 })
-      }, '已进入柔顺跟随，请扶稳实物并摆成标准姿态')
+      await act(() => startReferenceStep({
+        enter: state?.active ? undefined : () => run('enter'),
+        follow: () => run('mode', { mode: 'follow', p: state?.p ?? 20 }),
+        advance: () => setStep(1),
+      }), '已进入柔顺跟随，请扶稳实物并摆成标准姿态')
     } else setStep(i => i + 1)
   }
   async function finish() {
@@ -121,27 +145,19 @@ export function Wizard({ info, refresh, done }: WizardProps) {
     <ol aria-label="标定步骤" className="flex flex-wrap gap-2">{steps.map((name, i) => <li key={name} aria-current={i === step ? 'step' : undefined}>
       <Badge variant={i === step ? 'default' : 'outline'}>{i + 1} · {name}</Badge>
     </li>)}</ol>
-    {step > 0 && <DebugToolbar session={session} />}
+    {step > 0 && <DebugToolbar session={session} commissioning />}
     <DebugNotices session={session} />
     {step === 0 && <>
-      {info ? <HardwareForm key={info.configured_driver + info.configured_port} info={info} refresh={refresh} wizard servoVerified={verified} onPending={setHardwarePending} /> : <p>等待读取串口配置…</p>}
-      <Panel title="验证串口连接" description="探测当前串口，读到至少一颗有效舵机即可继续；不依赖普通控制或策略的就绪状态。">
-        <FieldGroup>
-          <Button disabled={!serialReady || busy} onClick={async () => {
-            setVerifiedAt(0)
-            await act(async () => {
-              const result = await run('probe')
-              if (!servoResponseCount(result)) throw Error('此串口没有读到有效舵机，请检查驱动、串口、波特率和供电')
-              setVerifiedAt(Date.now())
-            }, '串口已验证，可以进入标准零点设置')
-          }}>验证串口上的舵机</Button>
-          <p className="text-sm">{verified ? `已验证舵机响应 · ${count} / 15 在线` : '请先验证所选串口上的舵机。'}</p>
-          {verified && count < 15 && <small className="text-muted-foreground">串口已确认；下一步完整摆姿采集仍需要全部 15 颗舵机在线。</small>}
-        </FieldGroup>
-      </Panel>
-      {!!state?.readings.length && <JointTable session={session} edit={false} />}
+      {info ? <fieldset disabled={verifying || busy} className="min-w-0">
+        <HardwareForm key={info.configured_driver + info.configured_port} info={info} refresh={refresh}
+          wizard servoVerified={verified} onPending={setHardwarePending} ref={hardware} onSave={() => void saveAndVerify()}>
+          <div className="flex flex-wrap items-center gap-3">
+            <Button type="submit" disabled={verifying || busy}>{verifying ? '保存并验证中…' : '保存并验证'}</Button>
+            {verified && <p role="status" className="text-sm text-muted-foreground">检测到 {count} 颗舵机</p>}
+          </div>
+        </HardwareForm>
+      </fieldset> : <p>等待读取串口配置…</p>}
     </>}
-    {(step === 1 || step === 2) && <Panel title="摆姿保持方式" description="默认柔顺跟随，可随时卸力。输出上限与 P 独立设置。"><Modes session={session} /></Panel>}
     {step === 1 && <ReferenceCapture session={session} />}
     {step === 2 && <>
       <JointGuide session={session} />

@@ -1,11 +1,15 @@
 import { useEffect, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
-import { FieldGroup } from '@/components/ui/field'
+import { Field, FieldGroup, FieldLabel, FieldSet, FieldLegend } from '@/components/ui/field'
+import { Slider } from '@/components/ui/slider'
+import { Separator } from '@/components/ui/separator'
+import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { Choice, Panel, Problem, useFeedback } from './StudioUI'
 import { PoseView } from './PoseView'
-import { labels } from '@/lib/motion'
-import { demoDegrees, demoPose, observedDirection, referenceOffsetDegrees } from '@/lib/commissioning'
+import { labels, jointDisplayOrder, nextGuidedJoint } from '@/lib/motion'
+import { demoDegrees, demoPose, observedDirection, referenceOffsetDegrees, validGuidedEndpoints, DIRECTION_MIN_TICKS } from '@/lib/commissioning'
+import { POSITION_MIN_TICKS, POSITION_MAX_TICKS } from '@/lib/calibration'
 import type { DebugSession } from '@/lib/session'
 
 interface StepProps { session: DebugSession }
@@ -30,11 +34,38 @@ export function ReferenceCapture({ session }: StepProps) {
 }
 
 type Stage = 'positive' | 'negative' | 'limits'
-interface Measurements { positive?: number; negative?: number; first?: number; second?: number }
+interface Measurements { direction?: 1 | -1; start?: number; positive?: number; negative?: number; first?: number; second?: number }
+interface SimulatedJointProps { session: DebugSession; id: number; reference: number }
+function SimulatedJoint({ session, id, reference }: SimulatedJointProps) {
+  const { state, busy, run } = session
+  const [draft, setDraft] = useState<number | null>(null)
+  const { act } = useFeedback()
+  if (!state?.simulated) return null
+  const ticks = state.readings.find(r => r.id === id)?.ticks ?? reference
+  const min = Math.max(POSITION_MIN_TICKS, reference - 256), max = Math.min(POSITION_MAX_TICKS, reference + 256)
+  const disabled = !state.active || busy
+  async function move(value: number) {
+    await act(() => run('simulate_position', { id, ticks: Math.max(min, Math.min(max, Math.round(value))) }))
+    setDraft(null)
+  }
+  return <FieldGroup className="gap-3 rounded-xl border p-3">
+    <Field>
+      <FieldLabel id="simulated-joint-position">模拟编码器位置 <output>{draft ?? ticks}</output></FieldLabel>
+      <Slider aria-labelledby="simulated-joint-position" min={min} max={max} step={1} value={[draft ?? ticks]}
+        disabled={disabled} onValueChange={values => setDraft(values[0])} onValueCommit={values => void move(values[0])} />
+    </Field>
+    <div className="flex flex-wrap gap-2">
+      <Button size="sm" variant="outline" disabled={disabled} onClick={() => void move(ticks-8)}>−8 刻度</Button>
+      <Button size="sm" variant="outline" disabled={disabled} onClick={() => void move(reference)}>回标准位</Button>
+      <Button size="sm" variant="outline" disabled={disabled} onClick={() => void move(ticks+8)}>+8 刻度</Button>
+    </div>
+    <small className="text-xs text-muted-foreground">仅修改假硬件回读，可用于记录方向与限位；不连接实机，不模拟受力。</small>
+  </FieldGroup>
+}
 export function JointGuide({ session }: StepProps) {
   const { state, busy, fresh, run } = session
   const { act } = useFeedback()
-  const [index, setIndex] = useState(0)
+  const [index, setIndex] = useState<number>(jointDisplayOrder[0])
   const [stage, setStage] = useState<Stage>('positive')
   const [measurements, setMeasurements] = useState<Record<number, Measurements>>({})
   const [fraction, setFraction] = useState(0)
@@ -62,73 +93,101 @@ export function JointGuide({ session }: StepProps) {
   const reading = state.readings.find(r => r.id === joint.id)
   const points = measurements[joint.id] ?? {}
   const reference = state.reference_ticks[index]
-  const sign = observedDirection(reference, points.positive, points.negative, index)
+  const sign = points.direction ?? (points.start != null ? observedDirection(points.start, points.positive, points.negative) : joint.direction)
   const offset = referenceOffsetDegrees(reading?.ticks, reference, sign ?? joint.direction)
   const disabled = busy || !state.active || !fresh || reading?.ticks == null || !!reading.error
   const update = (point: Partial<Measurements>) => setMeasurements(old => ({ ...old, [joint.id]: { ...old[joint.id], ...point } }))
   const endpoints = points.first != null && points.second != null ? [Math.min(points.first, points.second), Math.max(points.first, points.second)] : null
-  const validEndpoints = !!endpoints && endpoints[0] < endpoints[1] && [reference, points.positive, points.negative].every(v => v != null && v >= endpoints[0] && v <= endpoints[1])
+  const validEndpoints = validGuidedEndpoints(points.first, points.second, reference)
   const direction = sign ?? joint.direction
   const directionText = direction === 1 ? '正向' : direction === -1 ? '反向' : '待采集'
   return <div className="grid gap-4 lg:grid-cols-[1.15fr_1fr]">
     <div className="flex min-h-[420px] flex-col gap-2">
       <PoseView angles={demoPose(state.reference, index, fraction)} selectedJoint={index}
+        rotationDirection={stage === 'positive' ? 1 : stage === 'negative' ? -1 : 0}
         label={`${labels[index]} · ${stage === 'positive' ? '正向演示' : stage === 'negative' ? '反向演示' : '标准姿态参照'}`} />
-      <small className="text-center text-xs text-muted-foreground">模型偏转 {fraction >= 0 ? '+' : ''}{(fraction * demoDegrees(index)).toFixed(1)}° · 仅网页演示，不驱动实物</small>
+      <small className="text-center text-xs text-muted-foreground">模型偏转 {fraction >= 0 ? '+' : ''}{(fraction * demoDegrees(index)).toFixed(1)}°{stage !== 'limits' && ' · 箭头为本步旋转方向'} · 仅网页演示，不驱动实物</small>
     </div>
-    <Panel title="逐关节确认" description="左腿配置会自动映射到右腿。头部与嘴部逐个记录；右腿也可单独选择校正。">
+    <Panel title="逐关节确认" description="按嘴部、头颈、左腿依次标定。右腿方向与限位由左腿镜像生成，无需重复操作；需要时可单独选择修正。">
       <FieldGroup>
         <Choice label="当前关节" value={String(index)} onChange={v => setIndex(Number(v))}
-          options={labels.map((name, i) => [String(i), `${name} / ID ${state.settings[i].id}${state.joint_calibrated[i] ? ' · 已保存' : ''}${state.mirrored[i] ? '（镜像）' : ''}`])} />
+          options={jointDisplayOrder.map(i => [String(i), `${labels[i]} / ID ${state.settings[i].id}${state.joint_calibrated[i] ? ' · 已保存' : ''}${state.mirrored[i] ? '（镜像）' : ''}`])} />
         <div className="rounded-xl border p-3">
           <p className="text-sm">当前位置 <span className="font-mono tabular-nums">{reading?.ticks ?? '—'}</span></p>
           <small className="block text-xs text-muted-foreground">{offset == null ? '方向待确认；请先观察模型正、反向演示' : `${offset >= 0 ? '+' : ''}${offset.toFixed(2)}° · 相对标准零点`}</small>
-          <small className="block text-xs text-muted-foreground">方向：{directionText}</small>
         </div>
-        <div className="flex gap-2">
-          <Button variant={stage === 'positive' ? 'default' : 'outline'} size="sm" onClick={() => setStage('positive')}>1 · 正向</Button>
-          <Button variant={stage === 'negative' ? 'default' : 'outline'} size="sm" disabled={points.positive == null} onClick={() => setStage('negative')}>2 · 反向</Button>
-          <Button variant={stage === 'limits' ? 'default' : 'outline'} size="sm" disabled={sign == null} onClick={() => setStage('limits')}>3 · 限位</Button>
-        </div>
-        {stage !== 'limits' ? <>
-          <p className="text-sm">{stage === 'positive' ? '把此关节从标准姿态沿模型演示方向轻转' : '先摆回标准姿态，再沿相反的模型演示方向轻转'}约 {demoDegrees(index)}°，保持位置后记录。观察方向随视角变化，以模型动作一致为准。</p>
-          <Button disabled={disabled} onClick={() => {
-            if (reading?.ticks == null) return
-            if (stage === 'positive') {
-              const degrees = Math.abs(reading.ticks - reference) * 360 / 4096
-              if (degrees < demoDegrees(index) * .4 || degrees > demoDegrees(index) * 2) {
-                void act(async () => { throw Error(`请从标准姿态转动约 ${demoDegrees(index)}° 后记录，当前约 ${degrees.toFixed(1)}°`) })
-                return
+        <SimulatedJoint key={joint.id} session={session} id={joint.id} reference={reference} />
+        <FieldSet className="gap-2 rounded-xl border p-3">
+          <FieldLegend variant="label">舵机方向</FieldLegend>
+          <div className="flex items-center gap-3">
+            <ToggleGroup type="single" variant="outline" size="sm" spacing={0} aria-label="舵机方向"
+              value={sign == null ? '' : String(sign)} disabled={busy || !state.active}
+              onValueChange={value => {
+                if (value !== '1' && value !== '-1') return
+                update({ direction: value === '1' ? 1 : -1, start: undefined, positive: undefined, negative: undefined })
+              }}>
+              <ToggleGroupItem value="1">正向</ToggleGroupItem>
+              <ToggleGroupItem value="-1">反向</ToggleGroupItem>
+            </ToggleGroup>
+            {sign == null && <span className="text-xs text-muted-foreground">待确认</span>}
+          </div>
+          <h3 id="direction-sampling-title" className="mt-2 text-sm font-medium">采样识别</h3>
+          <div className="flex flex-wrap items-center gap-2" role="group" aria-labelledby="direction-sampling-title" aria-describedby="direction-sampling-help">
+            <ToggleGroup type="single" variant="outline" size="sm" spacing={0} aria-label="采样演示方向"
+              value={stage === 'limits' ? '' : stage} onValueChange={value => {
+                if (value === 'positive' || value === 'negative') setStage(value)
+              }}>
+              <ToggleGroupItem value="positive">正向采样</ToggleGroupItem>
+              <ToggleGroupItem value="negative">反向采样</ToggleGroupItem>
+            </ToggleGroup>
+            <Separator orientation="vertical" className="mx-1 h-6" />
+            <Button size="sm" variant="outline" disabled={disabled} onClick={() => {
+              if (stage === 'limits') setStage('positive')
+              update({ direction: undefined, start: reading!.ticks!, positive: undefined, negative: undefined, first: undefined, second: undefined })
+            }}>{points.start == null ? '记录起点' : '重记起点'}</Button>
+            <Button size="sm" disabled={disabled || points.start == null || stage === 'limits'} onClick={() => {
+              if (reading?.ticks == null || points.start == null) return
+              if (Math.abs(reading.ticks-points.start) < DIRECTION_MIN_TICKS) {
+                void act(async () => { throw Error('位移太小，请沿图示方向安全轻转至少 8 刻度（约 0.70°），无需回零。') }); return
               }
-              update({ positive: reading.ticks, negative: undefined, first: undefined, second: undefined })
-              setStage('negative')
-            } else {
-              const result = observedDirection(reference, points.positive, reading.ticks, index)
-              if (!result) { void act(async () => { throw Error('两次转动需位于标准姿态两侧，且角度与模型演示相近') }); return }
-              update({ negative: reading.ticks }); setStage('limits')
-            }
-          }}>{stage === 'positive' ? '记录正向位置' : '记录反向位置'}</Button>
-          <small className="text-muted-foreground">正向样本：{points.positive ?? '未记录'} · 反向样本：{points.negative ?? '未记录'}</small>
-        </> : <>
+              const positive = stage === 'positive' ? reading.ticks : points.positive
+              const negative = stage === 'negative' ? reading.ticks : points.negative
+              const observed = observedDirection(points.start, positive, negative)
+              if (observed == null) {
+                void act(async () => { throw Error('此次采样与已记录的方向矛盾，请重记起点后按箭头方向重新记录。') }); return
+              }
+              update({ direction: observed === 1 ? 1 : -1, positive, negative }); setStage('limits')
+            }}>记录终点</Button>
+          </div>
+          <p id="direction-sampling-help" className="text-xs leading-relaxed text-muted-foreground">先选演示方向 → 记录起点 → 沿模型箭头轻转 → 记录终点，自动填写上方舵机方向。已知方向可直接在上方选择，无需采样。无需回零，至少移动 8 刻度（约 0.70°），接近限位可换另一侧。</p>
+          <small className="text-xs text-muted-foreground" aria-live="polite">
+            {stage === 'limits' && sign != null ? `已确认：${directionText}` : points.start != null ? `已记录起点：${points.start} 刻度` : '尚未记录起点'}
+          </small>
+        </FieldSet>
+        <FieldSet className="rounded-xl border p-4">
+          <FieldLegend variant="label">安全限位</FieldLegend>
           <p className="text-sm">分别摆到两端的安全位置并记录。不要强行顶住机械止挡。</p>
           <div className="grid grid-cols-2 gap-3">
             {(['first', 'second'] as const).map((key, i) => <div key={key} className="flex flex-col gap-1">
-              <Button variant="outline" disabled={disabled} onClick={() => update({ [key]: reading!.ticks! })}>记录第 {i + 1} 个限位</Button>
+              <Button variant="outline" disabled={disabled} onClick={() => { setStage('limits'); update({ [key]: reading!.ticks! }) }}>记录第 {i + 1} 个限位</Button>
               <small className="text-xs text-muted-foreground">{points[key] ?? '未记录'}{points[key] != null && <span className="block">{referenceOffsetDegrees(points[key], reference, sign)?.toFixed(2)}°</span>}</small>
             </div>)}
           </div>
-          {endpoints && !validEndpoints && <Problem>两端限位必须包含标准位置及正、反向样本，并且不能相同。</Problem>}
+          {endpoints && !validEndpoints && <Problem>两端限位须包含标准零位，且不能相同；无需包含之前的方向采样位置。</Problem>}
+        </FieldSet>
           <Button disabled={disabled || sign == null || !validEndpoints} onClick={async () => {
             if (sign == null || !endpoints) return
-            if (await act(() => run('joint_calibration', { id: joint.id, positive_ticks: points.positive,
+            if (await act(() => run('joint_calibration', { id: joint.id, direction: sign, direction_start_ticks: points.start, positive_ticks: points.positive,
               negative_ticks: points.negative, min_ticks: endpoints[0], max_ticks: endpoints[1], mirror: index < 5 }),
               index < 5 ? '关节已保存，并生成对称右腿配置' : '关节方向与限位已保存')) {
               setStage('positive')
-              if (index < 9) setIndex(index + 1)
+              const next = nextGuidedJoint(index)
+              if (next != null) setIndex(next)
+              else if (index === 4) setStage('limits')
             }
           }}>保存本关节{index < 5 ? '并映射右腿' : ''}</Button>
-        </>}
         {index < 5 && <small className="text-xs text-muted-foreground">镜像假设左右舵机型号及安装轴方向一致，使用右腿自身标准位置生成角度范围。右腿镜像项可单独重新标定。</small>}
+        {index === 4 && state.joint_calibrated.slice(0, 5).every(Boolean) && <Badge variant="secondary">左腿已完成，右腿已镜像生成，可点击下一步</Badge>}
         {state.mirrored[index] && <Badge variant="secondary">由左腿镜像生成 · 尚非独立方向实测</Badge>}
         <Problem>{reading?.error}</Problem>
       </FieldGroup>
