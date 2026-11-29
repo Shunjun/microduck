@@ -1,4 +1,5 @@
 // Depth-tested browser rendering. Studio uses full CAD geometry; joint order follows robotctl.
+import { rotationArrow } from './rotation-arrow.js'
 export const DEFAULT_VIEW = Object.freeze({ yaw: 0.8, pitch: 0.3, zoom: 1 })
 export const PITCH_LIMITS = Object.freeze({ min: -Math.PI / 6, max: 70 * Math.PI / 180 })
 export const clampPitch = (pitch) => Math.max(PITCH_LIMITS.min, Math.min(PITCH_LIMITS.max, pitch))
@@ -27,6 +28,22 @@ const mul = (a, b) => [
   a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
 ]
 const compose = (a, b) => ({ p: add(a.p, rotate(a.q, b.p)), q: mul(a.q, b.q) })
+export function bodyPoses(bodies, angles, orientation) {
+  const poses = [], frames = []
+  for (const body of bodies) {
+    let frame = { p: body.p, q: body.q }
+    if (body.parent < 0 && orientation) frame.q = mul(orientation, frame.q)
+    if (body.parent >= 0) frame = compose(poses[body.parent], frame)
+    frames.push(frame)
+    let pose = frame
+    if (body.joint >= 0) {
+      const angle = angles[body.joint] || 0, sine = Math.sin(angle / 2)
+      pose = compose(frame, { p: [0, 0, 0], q: [Math.cos(angle / 2), ...body.axis.map(x => x * sine)] })
+    }
+    poses.push(pose)
+  }
+  return { poses, frames }
+}
 export function parseMesh(buffer) {
   const v = new DataView(buffer)
   let o = 0
@@ -204,6 +221,8 @@ export class Preview {
     this.meshBuffers = []
     this.uploadedModel = null
     this.gridBuffer = gl.createBuffer()
+    this.arrowBuffer = gl.createBuffer()
+    this.arrowKey = null
     const grid = []
     for (let k = -6; k <= 6; k++) {
       for (const p of [
@@ -236,6 +255,8 @@ export class Preview {
   }
 
   highlightJoint(index) { this.selectedJoint = index; this.draw() }
+  showRotation(direction) { this.rotationDirection = Math.sign(direction); this.draw() }
+  hasJointAxis(index) { return !!this.model?.bodies.some(body => body.joint === index && Math.hypot(...body.axis) > 1e-9) }
 
   pose(angles, orientation = [1, 0, 0, 0]) {
     this.angles = angles
@@ -342,21 +363,7 @@ export class Preview {
     gl.drawArrays(gl.LINES, 0, this.gridCount)
     gl.depthMask(true)
 
-    const poses = []
-    for (const body of this.model.bodies) {
-      let pose = { p: body.p, q: body.q }
-      if (body.joint >= 0) {
-        const angle = this.angles[body.joint] || 0,
-          s = Math.sin(angle / 2)
-        pose = compose(pose, {
-          p: [0, 0, 0],
-          q: [Math.cos(angle / 2), ...body.axis.map((x) => x * s)],
-        })
-      }
-      // Rotate the trunk about its measured origin. The floor grid remains horizontal.
-      if (body.parent < 0 && this.orientation) pose.q = mul(this.orientation, pose.q)
-      poses.push(body.parent < 0 ? pose : compose(poses[body.parent], pose))
-    }
+    const { poses, frames } = bodyPoses(this.model.bodies, this.angles, this.orientation)
     // Full-resolution CAD stays in static GPU buffers, shared by every repeated part.
     // Only rigid transforms and material colour change as the servos move.
     this.uploadModel()
@@ -368,6 +375,34 @@ export class Preview {
       this.bind(mesh.buffer)
       gl.drawArrays(gl.TRIANGLES, 0, mesh.count)
     }
+    this.drawRotation(frames)
+  }
+
+  drawRotation(frames) {
+    if (!this.rotationDirection || !this.hasJointAxis(this.selectedJoint)) return
+    const i = this.model.bodies.findIndex(body => body.joint === this.selectedJoint)
+    const frame = frames[i], axis = this.model.bodies[i].axis
+    // Place the arc on the visible side of the shaft, without changing the signed joint axis.
+    const towardCamera = [-Math.sin(this.yaw)*Math.cos(this.pitch), -Math.cos(this.yaw)*Math.cos(this.pitch), Math.sin(this.pitch)]
+    const radial = rotate([frame.q[0], ...frame.q.slice(1).map(x => -x)], towardCamera)
+    const side = axis.reduce((sum, x, j) => sum + x * radial[j], 0) >= 0 ? 1 : -1
+    const key = [i, this.rotationDirection, side, this.yaw, this.pitch, ...frame.q].join('|')
+    const gl = this.gl
+    if (key !== this.arrowKey) {
+      const arrow = rotationArrow(axis, this.rotationDirection, { offset: side * .028, radial })
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.arrowBuffer)
+      gl.bufferData(gl.ARRAY_BUFFER, arrow.vertices, gl.DYNAMIC_DRAW)
+      this.arrowCount = arrow.vertices.length / 6
+      this.arrowKey = key
+    }
+    // Editor-style 3D gizmo: don't bury the instruction inside opaque servo housings.
+    // Clear only depth, preserving model colour and depth-testing the arrow against itself.
+    gl.clear(gl.DEPTH_BUFFER_BIT)
+    this.transform(frame)
+    gl.uniform3f(this.color, .97, .38, .08)
+    gl.uniform1f(this.shade, .35)
+    this.bind(this.arrowBuffer)
+    gl.drawArrays(gl.TRIANGLES, 0, this.arrowCount)
   }
 
   dispose() {
@@ -379,6 +414,7 @@ export class Preview {
     if (!this.gl) return
     for (const mesh of this.meshBuffers || []) this.gl.deleteBuffer(mesh.buffer)
     this.gl.deleteBuffer(this.gridBuffer)
+    this.gl.deleteBuffer(this.arrowBuffer)
     this.gl.deleteProgram(this.program)
     this.gl.getExtension('WEBGL_lose_context')?.loseContext()
   }

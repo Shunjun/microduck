@@ -11,18 +11,20 @@ interface PoseProps {
   orientation?: number[]
   label: string
   selectedJoint?: number
+  rotationDirection?: number
   children?: ReactNode
 }
-export function PoseView({ angles, orientation, label, selectedJoint = -1, children }: PoseProps) {
+export function PoseView({ angles, orientation, label, selectedJoint = -1, rotationDirection = 0, children }: PoseProps) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const surface = useRef<HTMLDivElement>(null)
   const engine = useRef<Preview | null>(null)
   const [error, setError] = useState('')
+  const [loaded, setLoaded] = useState(false)
   const { act } = useFeedback()
   useEffect(() => {
     const preview = (engine.current = new Preview(canvas.current))
     let live = true
-    preview.load().catch((cause: unknown) => {
+    preview.load().then(() => { if (live) setLoaded(true) }).catch((cause: unknown) => {
       if (live) setError(message(cause))
     })
     return () => {
@@ -35,6 +37,7 @@ export function PoseView({ angles, orientation, label, selectedJoint = -1, child
     if (angles) engine.current?.pose(angles, orientation)
   }, [angles, orientation])
   useEffect(() => { engine.current?.highlightJoint(selectedJoint) }, [selectedJoint])
+  useEffect(() => { engine.current?.showRotation(rotationDirection) }, [rotationDirection])
   return (
     <div
       ref={surface}
@@ -56,6 +59,8 @@ export function PoseView({ angles, orientation, label, selectedJoint = -1, child
           {error}
         </p>
       )}
+      {loaded && !!rotationDirection && !engine.current?.hasJointAxis(selectedJoint) &&
+        <p className="absolute inset-x-4 bottom-14 text-center text-xs text-muted-foreground">此关节的模型未提供旋转轴，暂不显示方向箭头。</p>}
       {children}
       <div className="pointer-events-none absolute inset-x-4 bottom-4 flex justify-between">
         <Button

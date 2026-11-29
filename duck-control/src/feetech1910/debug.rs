@@ -135,6 +135,7 @@ pub fn exchange<B: RegisterBus>(
                     voltage: Some(s.voltage),
                     temperature: Some(s.temperature_c),
                     current_raw: Some(s.current_raw),
+                    load_raw: Some(s.load_raw),
                     error: (s.status != 0).then(|| format!("hardware status {}", s.status)),
                 })
             })();

@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
-import { Field, FieldGroup, FieldLabel, FieldDescription } from '@/components/ui/field'
+import { Field, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Slider } from '@/components/ui/slider'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import {
@@ -15,26 +15,29 @@ import {
 import { Input } from '@/components/ui/input'
 import { Choice, Panel, Problem, TextField, useFeedback } from './StudioUI'
 import type { DebugSession } from '@/lib/session'
-import type { Joint } from '@/lib/model'
-import { labels } from '@/lib/motion'
+import type { Joint, DebugState } from '@/lib/model'
+import { labels, jointDisplayOrder } from '@/lib/motion'
 import { PoseView } from './PoseView'
 import { canEditZero, jointLimits, POSITION_MIN_TICKS, POSITION_MAX_TICKS } from '@/lib/calibration'
-import { referenceOffsetDegrees } from '@/lib/commissioning'
+import { referenceOffsetDegrees, debugModeRequest } from '@/lib/commissioning'
 
 interface SessionProps {
   session: DebugSession
 }
 const modes = { off: '卸力', hold: '固定保持', follow: '柔顺跟随' }
-export function DebugToolbar({ session }: SessionProps) {
+interface ToolbarProps extends SessionProps {
+  commissioning?: boolean
+}
+export function DebugToolbar({ session, commissioning = false }: ToolbarProps) {
   const { state, busy, run } = session
-  const { act, confirm } = useFeedback()
+  const { act } = useFeedback()
   return (
     <div className="flex flex-wrap items-center gap-2">
       <Badge variant="secondary">
         {state?.simulated ? '模拟设备 · ' : ''}
-        {state?.active ? '调试模式' : '正常控制'}
+        {commissioning ? '标定中' : state?.active ? '调试模式' : '正常控制'}
       </Badge>
-      <Button
+      {!commissioning && <><Button
         disabled={busy || !state || state.active}
         onClick={() => act(() => run('enter'), '已进入调试并请求卸力，请扶稳实物')}
       >
@@ -46,88 +49,40 @@ export function DebugToolbar({ session }: SessionProps) {
         onClick={() => act(() => run('exit'), '已退出调试，运动策略需要另行启用')}
       >
         退出调试
-      </Button>
-      <Button
-        variant="destructive"
-        disabled={!state?.active || busy}
-        onClick={async () => {
-          if (await confirm('全部卸力？', '请先扶稳实物，卸力后关节可能下垂。'))
-            await act(() => run('torque', { id: null, on: false }), '已请求全部卸力，请检查回读')
-        }}
-      >
-        全部卸力
-      </Button>
+      </Button></>}
+      <Modes session={session} />
     </div>
   )
 }
 
-export function Modes({ session }: SessionProps) {
+function Modes({ session }: SessionProps) {
   const { state, busy, run } = session
-  const [p, setP] = useState(20)
+  const [draft, setDraft] = useState<string | null>(null)
+  const value = draft ?? String(state?.p ?? 20)
+  const valid = value.trim() !== '' && Number.isInteger(Number(value)) && Number(value) >= 0 && Number(value) <= 254
   const { act } = useFeedback()
-  return (
-    <FieldGroup>
-      <Field>
-        <FieldLabel>保持方式</FieldLabel>
-        <ToggleGroup
-          type="single"
-          variant="outline"
-          disabled={!state?.active || busy}
-          value={state?.mode || 'off'}
-          onValueChange={(v) => {
-            if (v) void act(() => run('mode', { mode: v, p }))
-          }}
-        >
-          {Object.entries(modes).map(([v, label]) => (
-            <ToggleGroupItem key={v} value={v} disabled={v === 'hold' && !state?.settings.every(jointLimits)}>
-              {label}
-            </ToggleGroupItem>
-          ))}
-        </ToggleGroup>
+  async function change(mode: DebugState['mode']) {
+    if (await act(() => run('mode', debugModeRequest(mode, value, state?.p ?? 20)))) setDraft(null)
+  }
+  return <div className="flex flex-wrap items-center gap-3">
+    <ToggleGroup aria-label="姿态保持方式" type="single" variant="outline" size="sm"
+      disabled={!state?.active || busy} value={state?.mode || 'off'}
+      onValueChange={v => { if (v === 'off' || v === 'hold' || v === 'follow') void change(v) }}>
+      {Object.entries(modes).map(([mode, label]) => <ToggleGroupItem key={mode} value={mode}
+        disabled={mode === 'hold' && !state?.settings.every(jointLimits)}>{label}</ToggleGroupItem>)}
+    </ToggleGroup>
+    <form onSubmit={event => {
+      event.preventDefault()
+      if (state?.active && state.mode !== 'off' && !busy) void change(state.mode)
+    }}>
+      <Field orientation="horizontal" className="w-auto">
+        <FieldLabel htmlFor="hold-gain">P</FieldLabel>
+        <Input id="hold-gain" aria-label="调试 P" type="number" density="compact" className="w-20"
+          min={0} max={254} step={1} required value={value} disabled={!state?.active || busy}
+          onChange={event => setDraft(event.target.value)} />
+        <Button type="submit" size="sm" variant="outline" disabled={!state?.active || state.mode === 'off' || busy || !valid}>应用</Button>
       </Field>
-      <Field>
-        <FieldLabel id="hold-gain">
-          本次调试 P <output>{p}</output>
-        </FieldLabel>
-        <Slider
-          aria-labelledby="hold-gain"
-          value={[p]}
-          min={0}
-          max={254}
-          onValueChange={(v) => setP(v[0])}
-        />
-        <FieldDescription>选择保持方式时应用。柔顺跟随约移动 0.35° 后响应；输出上限在下方调节，仍需扶稳实物。</FieldDescription>
-      </Field>
-      <Field>
-        <FieldLabel id="follow-output-limit">跟随输出上限 <output>{((state?.follow_output_limit ?? 250) / 10).toFixed(0)}%</output></FieldLabel>
-        <FollowOutputSlider session={session} />
-        <FieldDescription>驱动输出上限，不是实测力矩。滑动结束后应用，0% 为卸力，不会提高舵机原有上限。</FieldDescription>
-      </Field>
-      <Button
-        variant="outline"
-        disabled={!state?.active || busy || state.mode === 'off'}
-        onClick={() =>
-          act(() => run('mode', { mode: state!.mode, p }), '调试 P 已应用到当前保持方式')
-        }
-      >
-        应用调试 P
-      </Button>
-    </FieldGroup>
-  )
-}
-
-function FollowOutputSlider({ session }: SessionProps) {
-  const { state, busy, run } = session
-  const [draft, setDraft] = useState<number | null>(null)
-  const { act } = useFeedback()
-  return <div className="flex items-center gap-3">
-    <Slider aria-labelledby="follow-output-limit" value={[draft ?? (state?.follow_output_limit ?? 250) / 10]} min={0} max={100} step={1}
-      disabled={!state?.active || busy} onValueChange={v => setDraft(v[0])}
-      onValueCommit={v => { void (async () => {
-        await act(() => run('follow_limit', { limit: Math.round(v[0] * 10) }), '跟随输出上限已应用')
-        setDraft(null)
-      })() }} />
-    <span className="w-12 shrink-0 text-right text-sm tabular-nums">{draft ?? (state?.follow_output_limit ?? 250) / 10}%</span>
+    </form>
   </div>
 }
 
@@ -197,7 +152,8 @@ export function JointTable({ session, selected, onSelect, edit = true, applied }
           </TableRow>
         </TableHeader>
         <TableBody>
-          {state.settings.map((joint, i) => {
+          {jointDisplayOrder.map(i => {
+            const joint = state.settings[i]
             const j = { ...joint, ...draft[joint.id] }
             const r = state.readings.find((v) => v.id === j.id)
             const angle =
@@ -224,7 +180,7 @@ export function JointTable({ session, selected, onSelect, edit = true, applied }
                   </small>}
                   {!state.reference_ticks && <small className="block text-xs text-muted-foreground">{angle}</small>}
                 </TableCell>
-                <TableCell>{r?.torque == null ? '未知' : r.torque ? '已使能' : '已卸力'}</TableCell>
+                <TableCell>{r?.torque == null ? '未知' : !r.torque ? '已卸力' : state.mode === 'follow' && state.follow_soft[i] ? '柔顺跟随' : '已使能'}</TableCell>
                 <TableCell>{r?.p ?? '—'}</TableCell>
                 <TableCell>{r?.output_limit == null ? '—' : (r.output_limit / 10).toFixed(1) + '%'}</TableCell>
                 <TableCell>
@@ -323,7 +279,7 @@ export function JointZeroControl({ session, index, onIndex }: JointEditorProps) 
         label="选中关节"
         value={String(index)}
         onChange={(v) => onIndex(Number(v))}
-        options={state!.settings.map((j, i) => [String(i), labels[i] + ' / ID ' + j.id])}
+        options={jointDisplayOrder.map(i => [String(i), labels[i] + ' / ID ' + state!.settings[i].id])}
       />
       <TextField
         label="软件零位（编码器计数）"
@@ -445,7 +401,6 @@ export function CalibrationPose({ session, saved }: SessionProps & { saved?: () 
         description="按需启用柔顺跟随。全部关节稳定至少 1 秒后，一键采集并保存零位；回归零位需先启用保持或柔顺跟随。"
       >
         <FieldGroup>
-          <Modes session={session} />
           <div className="flex flex-wrap gap-2">
             <Button
               disabled={!state?.active || busy}

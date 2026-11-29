@@ -1,4 +1,4 @@
-import { useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react'
+import { useEffect, useImperativeHandle, useRef, useState, type Ref, type ReactNode } from 'react'
 import type { SettingsSectionHandle } from './HardwareSettings'
 import { LockKeyhole, RefreshCw } from 'lucide-react'
 import { FieldGroup } from '@/components/ui/field'
@@ -23,8 +23,9 @@ interface HardwareFormProps {
   onPending?: (pending: boolean) => void
   ref?: Ref<SettingsSectionHandle>
   onSave?: () => void
+  children?: ReactNode
 }
-export function HardwareForm({ info, refresh, wizard = false, servoVerified = false, onPending, ref, onSave }: HardwareFormProps) {
+export function HardwareForm({ info, refresh, wizard = false, servoVerified = false, onPending, ref, onSave, children }: HardwareFormProps) {
   const [driver, setDriver] = useState(info.configured_driver)
   const [port, setPort] = useState(info.configured_port)
   const [normal, setNormal] = useState(String(info.normal_p))
@@ -65,7 +66,7 @@ export function HardwareForm({ info, refresh, wizard = false, servoVerified = fa
   return (
     <Panel
       title="舵机驱动与串口"
-      description="同一驱动下，变更端口或运行增益会停止运动并重连。更换驱动时，本次硬件配置一起在重启后生效。运动始终需要另行启用。"
+      description={wizard ? '选择驱动与串口，保存后自动检测舵机连接。' : '同一驱动下，变更端口或运行增益会停止运动并重连。更换驱动时，本次硬件配置一起在重启后生效。运动始终需要另行启用。'}
     >
       <form
         ref={form}
@@ -141,10 +142,11 @@ export function HardwareForm({ info, refresh, wizard = false, servoVerified = fa
               刷新状态
             </Button>
           </div>}
+          {children}
         </FieldGroup>
       </form>
       <div className="mt-3 flex flex-col items-start gap-2">
-        <Badge variant="secondary">{wizard ? (servoVerified ? '串口 · 已验证舵机' : '串口 · 待验证舵机') : '总线 · ' + (busNames[info.bus_status] || info.bus_status)}</Badge>
+        {!wizard && <Badge variant="secondary">{'总线 · ' + (busNames[info.bus_status] || info.bus_status)}</Badge>}
         {info.restart_required && (
           <p className="text-sm">
             驱动切换等待重启，端口和 P 也将在重启后生效。请停止运动后重启 robotd。

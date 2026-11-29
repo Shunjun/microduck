@@ -293,6 +293,7 @@ fn serial_adapter_checks_wire_checksum_id_and_device_error() {
         let mut bus = SerialBus {
             port: Box::new(slave),
             protocol: DynamixelProtocolHandler::v1(),
+            diagnostics: Default::default(),
         };
         let result = bus.read(200, 0, 10);
         assert_eq!(

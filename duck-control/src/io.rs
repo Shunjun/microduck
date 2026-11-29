@@ -113,6 +113,12 @@ pub struct ImuStale {
 }
 
 pub trait RobotIo {
+    /// Manual encoder injection for fake UI tests. Physical backends never implement this.
+    fn simulate_servo_position(&mut self, _id: u8, _ticks: i32) -> Result<()> {
+        Err(IoError::Bus(
+            "manual servo simulation unsupported by this backend".into(),
+        ))
+    }
     fn debug_imu(&mut self) -> Result<crate::servo_debug::ImuReading> {
         Err(IoError::Bus("body IMU debug unsupported".into()))
     }
@@ -436,6 +442,10 @@ impl RobotIo for FakeIo {
         op: &crate::servo_debug::DeviceOp,
     ) -> Result<Vec<crate::servo_debug::JointReading>> {
         self.debug_device.execute(op)
+    }
+
+    fn simulate_servo_position(&mut self, id: u8, ticks: i32) -> Result<()> {
+        self.debug_device.simulate_position(id, ticks)
     }
 
     fn read(&mut self) -> Result<Sensors> {

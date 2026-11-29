@@ -17,11 +17,10 @@ use std::{
 };
 use tokio::sync::oneshot;
 mod commissioning;
+mod follow;
 
 // Output drive ceiling, not 25% of a measured shaft torque. SRAM only.
 const FOLLOW_OUTPUT_LIMIT: u16 = 250;
-const FOLLOW_DEADBAND_TICKS: f64 = 4.; // 0.3515625 degrees at 4096 ticks/revolution.
-const FOLLOW_CONFIRM_SAMPLES: u8 = 2;
 type Reply = Result<Status, String>;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -42,14 +41,20 @@ pub enum Request {
     Exit,
     Scan,
     Probe,
+    SimulatePosition {
+        id: u8,
+        ticks: i32,
+    },
     ReferenceCapture,
     FollowLimit {
         limit: u16,
     },
     JointCalibration {
         id: u8,
-        positive_ticks: i32,
-        negative_ticks: i32,
+        direction: Option<i8>,
+        direction_start_ticks: Option<i32>,
+        positive_ticks: Option<i32>,
+        negative_ticks: Option<i32>,
         min_ticks: i32,
         max_ticks: i32,
         mirror: bool,
@@ -103,6 +108,7 @@ pub struct Status {
     pub mode: Mode,
     pub p: u8,
     pub follow_output_limit: u16,
+    pub follow_soft: [bool; NUM_JOINTS],
     pub reference_ticks: Option<[i32; NUM_JOINTS]>,
     pub joint_calibrated: [bool; NUM_JOINTS],
     pub mirrored: [bool; NUM_JOINTS],
@@ -166,6 +172,7 @@ impl Status {
             mode: Mode::Off,
             p: 20,
             follow_output_limit: FOLLOW_OUTPUT_LIMIT,
+            follow_soft: [false; NUM_JOINTS],
             reference_ticks: serde_json::from_value(
                 document["commissioning_reference_ticks"].clone(),
             )
@@ -304,7 +311,7 @@ pub struct Controller {
     samples: VecDeque<(Instant, [i32; NUM_JOINTS])>,
     imu_samples: VecDeque<(Instant, duck_control::servo_debug::ImuReading)>,
     target: Option<[f64; NUM_JOINTS]>,
-    follow_counts: [u8; NUM_JOINTS],
+    follow: [Option<follow::Follow>; NUM_JOINTS],
     output_limits: [Option<u16>; NUM_JOINTS],
 }
 impl Controller {
@@ -317,7 +324,7 @@ impl Controller {
             samples: VecDeque::new(),
             imu_samples: VecDeque::new(),
             target: None,
-            follow_counts: [0; NUM_JOINTS],
+            follow: [None; NUM_JOINTS],
             output_limits: [None; NUM_JOINTS],
         }
     }
@@ -347,6 +354,7 @@ impl Controller {
             }
         ) {
             self.may_hold = false;
+            self.reset_follow();
             // Restore original per-servo ceilings only after all-off was confirmed.
             for (i, &id) in JOINT_IDS.iter().enumerate() {
                 if let Some(limit) = self.output_limits[i] {
@@ -364,30 +372,25 @@ impl Controller {
         }
         Ok(())
     }
-    fn follow_target(&mut self, measured: &[i32; NUM_JOINTS], target: &mut [f64; NUM_JOINTS]) {
-        for i in 0..NUM_JOINTS {
-            let delta = f64::from(measured[i]) - target[i];
-            self.follow_counts[i] = if delta.abs() >= FOLLOW_DEADBAND_TICKS {
-                self.follow_counts[i].saturating_add(1)
-            } else {
-                0
-            };
-            if self.follow_counts[i] >= FOLLOW_CONFIRM_SAMPLES {
-                target[i] = f64::from(measured[i]);
-                self.follow_counts[i] = 0;
-            }
-        }
-    }
     fn motion_failed<T: duck_control::RobotIo>(
         &mut self,
         io: &mut duck_control::safety::Safety<T>,
         reason: String,
     ) -> String {
+        tracing::warn!(target: "servo_debug_diagnostic", error = %reason,
+            mode = ?self.status.mode, p = self.status.p,
+            follow_output_limit = self.status.follow_output_limit,
+            soft_states = ?self.status.follow_soft,
+            may_hold = self.may_hold, moving = self.status.moving,
+            target_ticks = ?self.target,
+            feedback_age_ms = ?self.last_read.map(|t| t.elapsed().as_millis() as u64),
+            readings = %serde_json::to_string(&self.status.readings).unwrap_or_default(),
+            "Servo debug failure; requesting all-joint unload");
         self.target = None;
         self.status.moving = false;
         self.status.mode = Mode::Off;
         self.samples.clear();
-        self.follow_counts = [0; NUM_JOINTS];
+        self.reset_follow();
         match self.device(
             io,
             DeviceOp::Torque {
@@ -473,9 +476,16 @@ impl Controller {
             let _ = pending.reply.send(result.map(|_| self.status.clone()));
         }
         if self.status.active
-            && self
-                .last_read
-                .is_none_or(|t| t.elapsed() >= Duration::from_millis(100))
+            && self.last_read.is_none_or(|t| {
+                t.elapsed()
+                    >= Duration::from_millis(
+                        if self.status.mode == Mode::Follow && !self.status.moving {
+                            20
+                        } else {
+                            100
+                        },
+                    )
+            })
         {
             let result = (|| {
                 self.device(io, DeviceOp::Read)?;
@@ -522,12 +532,10 @@ impl Controller {
                 {
                     self.samples.pop_front();
                 }
-                if let Some(mut target) = self.target {
+                if let Some(target) = self.target {
                     if self.status.mode == Mode::Follow && !self.status.moving {
-                        self.follow_target(&measured, &mut target);
-                        self.target = Some(target);
-                    }
-                    if self.status.mode != Mode::Off {
+                        self.follow_tick(io, &measured, Instant::now())?;
+                    } else if self.status.mode != Mode::Off {
                         // Prevalidate the entire pose before any joint is written.
                         let next: Vec<i32> = target
                             .iter()
@@ -628,9 +636,20 @@ impl Controller {
             return Err("enter servo debug mode first".into());
         }
         match r {
+            Request::SimulatePosition { id, ticks } => {
+                if !self.status.simulated {
+                    return Err("manual simulation is available only with --fake".into());
+                }
+                io.simulate_servo_position(id, ticks)
+                    .map_err(|e| e.to_string())?;
+                self.samples.clear();
+                self.device(io, DeviceOp::Read)?;
+            }
             Request::ReferenceCapture => self.capture_reference(path, io)?,
             Request::JointCalibration {
                 id,
+                direction,
+                direction_start_ticks,
                 positive_ticks,
                 negative_ticks,
                 min_ticks,
@@ -642,6 +661,8 @@ impl Controller {
                     io,
                     commissioning::JointEvidence {
                         id,
+                        direction,
+                        direction_start_ticks,
                         positive_ticks,
                         negative_ticks,
                         min_ticks,
@@ -817,7 +838,7 @@ impl Controller {
                 self.status.saved = Some(path.display().to_string());
                 self.samples.clear();
                 self.target = None;
-                self.follow_counts = [0; NUM_JOINTS];
+                self.reset_follow();
             }
             Request::Settings { joints } => {
                 if self.status.mode != Mode::Off {
@@ -861,7 +882,7 @@ impl Controller {
                     },
                 )?;
                 self.status.mode = Mode::Off;
-                self.follow_counts = [0; NUM_JOINTS];
+                self.reset_follow();
                 self.device(io, DeviceOp::Read)?;
                 let pose = self.positions()?;
                 if mode != Mode::Off {
@@ -872,6 +893,11 @@ impl Controller {
                         }
                     }
                     if mode == Mode::Follow {
+                        for reading in &self.status.readings {
+                            reading
+                                .load_percent()
+                                .map_err(|e| format!("servo {}: {e}", reading.id))?;
+                        }
                         // Snapshot every ceiling before any change; never raise an existing lower cap.
                         let original: Vec<u16> = JOINT_IDS
                             .iter()
@@ -966,6 +992,7 @@ impl Controller {
                     .map_err(|e| e.to_string())?;
                 let mut pose = self.positions()?.map(f64::from);
                 pose[i] = f64::from(ticks);
+                self.leave_soft_for_motion(io)?;
                 self.target = Some(pose);
                 self.status.moving = true;
                 self.samples.clear();
@@ -978,6 +1005,7 @@ impl Controller {
                 for (i, j) in self.status.settings.iter().enumerate() {
                     pose[i] = reference_target(*j, DEFAULT_POSITION[i])?;
                 }
+                self.leave_soft_for_motion(io)?;
                 self.target = Some(pose);
                 self.status.moving = true;
                 self.samples.clear();
@@ -1432,22 +1460,6 @@ mod workflow_tests {
         assert!(c.output_limits.iter().all(Option::is_none));
     }
 
-    #[test]
-    fn follow_responds_to_four_ticks_after_two_samples_without_chasing_noise() {
-        let (_d, _h, mut c, _io) = setup();
-        let mut target = [2000.; NUM_JOINTS];
-        let mut pose = [2000; NUM_JOINTS];
-        pose[0] += 3;
-        for _ in 0..5 {
-            c.follow_target(&pose, &mut target);
-        }
-        assert_eq!(target[0], 2000.);
-        pose[0] += 1;
-        c.follow_target(&pose, &mut target);
-        assert_eq!(target[0], 2000.);
-        c.follow_target(&pose, &mut target);
-        assert_eq!(target[0], 2004.);
-    }
     #[test]
     fn follow_preserves_a_lower_existing_ceiling() {
         let (_d, h, mut c, mut io) = setup();

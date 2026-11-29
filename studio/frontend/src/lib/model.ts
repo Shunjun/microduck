@@ -31,6 +31,7 @@ export interface Reading {
   temperature: number | null
   torque: boolean | null
   current_raw: number | null
+  load_raw: number | null
   error: string | null
 }
 
@@ -40,6 +41,7 @@ export interface DebugState {
   mode: 'off' | 'hold' | 'follow'
   p: number
   follow_output_limit: number
+  follow_soft: boolean[]
   reference_ticks: number[] | null
   joint_calibrated: boolean[]
   mirrored: boolean[]

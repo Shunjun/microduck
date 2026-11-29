@@ -53,8 +53,13 @@ pub fn boottime() -> u64 {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    // SAFETY: a valid out-pointer; CLOCK_BOOTTIME exists on every kernel this runs on.
-    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+    #[cfg(target_os = "linux")]
+    let clock = libc::CLOCK_BOOTTIME;
+    //Compatible: non-Linux development backends do not manage SSH; use their monotonic clock.
+    #[cfg(not(target_os = "linux"))]
+    let clock = libc::CLOCK_MONOTONIC;
+    // SAFETY: a valid out-pointer and a clock supported by the current platform.
+    unsafe { libc::clock_gettime(clock, &mut ts) };
     ts.tv_sec as u64
 }
 

@@ -123,3 +123,44 @@ impl Bus for Spidev {
         Ok(())
     }
 }
+
+//Compatible: keep the development build available off Linux, as Serial does.
+#[cfg(not(target_os = "linux"))]
+pub struct Spidev;
+
+#[cfg(not(target_os = "linux"))]
+impl Spidev {
+    pub fn open(_path: &std::path::Path) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "SPI NFC is only driven on Linux",
+        ))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Bus for Spidev {
+    fn transfer(&mut self, _tx: &[u8], _rx: &mut [u8]) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "SPI NFC is only driven on Linux",
+        ))
+    }
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+mod platform_tests {
+    use super::*;
+    #[test]
+    fn spi_cannot_open_or_transfer_on_development_platforms() {
+        let error = match Spidev::open(std::path::Path::new("/dev/not-a-device")) {
+            Err(error) => error,
+            Ok(_) => panic!("non-Linux SPI unexpectedly opened"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            Spidev.transfer(&[], &mut []).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
+}
