@@ -59,7 +59,7 @@ async function start(extra = []) {
     catch { connection.destroy(); return false; }
   }, 'fake IPC socket never appeared');
   socket.on('data', data);
-  await call('hello', { api_version: 82, client: 'studio-commissioning-test' });
+  await call('hello', { api_version: 83, client: 'studio-commissioning-test' });
 }
 const debug = (op, fields = {}) => call('robot.servoDebug', { op, ...fields });
 
@@ -82,19 +82,36 @@ try {
   assert.equal(prepared.reference_ticks, null);
   assert.ok(prepared.settings.every(j => j.zero_ticks == null && j.direction == null));
   await debug('simulate_position', { id: 13, ticks: 2248 });
-  const repeated = await debug('reference_prepare');
-  assert.equal(repeated.readings.find(r => r.id === 13).ticks, 2248, 're-entry must not recenter again');
+  let repeated = await debug('reference_prepare');
+  assert.equal(repeated.readings.find(r => r.id === 13).ticks, 2048, 'explicit re-entry resets all temporary midpoints');
+  await assert.rejects(readFile(calibration), { code: 'ENOENT' });
+  await debug('exit');
+  const cancelled = await debug('status');
+  assert.ok(cancelled.settings.every(j => j.offset_ticks === 0), 'cancel preserves restored observed offsets for the next Enter');
+  await assert.rejects(readFile(calibration), { code: 'ENOENT' });
+  await debug('enter');
+  repeated = await debug('reference_prepare');
+  // Reopening a bus must cancel its volatile transaction without committing a file.
+  await call('robot.setHardware', { servo_driver: 'feetech1910', port: '/dev/ttyS4' });
+  await until(async () => (await call('robot.hardware')).effective_port === '/dev/ttyS4', 'temporary calibration did not release the old port');
+  await assert.rejects(readFile(calibration), { code: 'ENOENT' });
+  await call('robot.setHardware', { servo_driver: 'feetech1910', port: '/dev/ttyS2' });
+  await until(async () => (await call('robot.hardware')).effective_port === '/dev/ttyS2', 'port did not return');
+  await until(async () => { try { await debug('enter'); return true; } catch { return false; } }, 'debug unavailable after draft cancellation');
+  repeated = await debug('reference_prepare');
   // Restore this simulator joint to its standard-pose coordinate for the capture fixture.
   await debug('simulate_position', { id: 13, ticks: scan.readings.find(r => r.id === 13).ticks });
-  await debug('settings', { joints: prepared.settings.map(j => ({ ...j, direction: 1, min_ticks: 0, max_ticks: 4095 })) }); // Explicit simulator fixture, never real mechanical limits.
+  await debug('settings', { joints: repeated.settings.map(j => ({ ...j, direction: 1, min_ticks: 0, max_ticks: 4095 })) }); // Explicit simulator fixture, never real mechanical limits.
   await assert.rejects(debug('finish'), /calibration|missing|invalid|field/i);
   // Stationary capture deliberately needs a real sampling window, rather than synthetic timestamps.
   await pause(2200);
   await debug('capture'); await debug('save');
-  const pose = JSON.parse(await readFile(calibration, 'utf8'));
+  await assert.rejects(readFile(calibration), { code: 'ENOENT' });
+  const pose = { joints: (await debug('status')).settings };
   const beforeZero = (await debug('scan')).readings.find(r => r.id === 13);
   await debug('set_zero', { id: 13, ticks: 2100 });
-  const adjusted = JSON.parse(await readFile(calibration, 'utf8'));
+  const adjusted = { joints: (await debug('status')).settings };
+  await assert.rejects(readFile(calibration), { code: 'ENOENT' });
   assert.deepEqual(adjusted.joints.filter(j => j.id !== 13), pose.joints.filter(j => j.id !== 13));
   const joint = adjusted.joints.find(j => j.id === 13);
   const previous = pose.joints.find(j => j.id === 13);
@@ -108,17 +125,18 @@ try {
   assert.equal(afterZero.offset_ticks, joint.offset_ticks, 'saved offset must match live readback');
   assert.equal(afterZero.torque, false, 'zero edits must leave the joint unloaded');
   assert.equal(afterZero.ticks - 2048, beforeZero.ticks - 2100, 'normalization must preserve the requested physical angle');
-  assert.ok((await readdir(work)).some(name => name.endsWith('.bak')));
+  assert.equal((await readdir(work)).some(name => name.endsWith('.bak')), false, 'temporary saves must not create file backups');
   await debug('units', { speed_rad_s_per_unit: .01, current_ma_per_unit: .1 }); // Simulator values only.
   await debug('imu_capture', { mount: [1, 0, 0, 0] }); await debug('imu_save');
-  assert.equal(JSON.parse(await readFile(calibration, 'utf8')).commissioning_pending, true);
-  await stop(); await start();
-  assert.equal((await call('robot.hardware')).calibration_required, true, 'a reboot before Finish must not bypass the wizard');
-  await until(async () => { try { await debug('enter'); return true; } catch { return false; } }, 'debug unavailable after restart');
+  await assert.rejects(readFile(calibration), { code: 'ENOENT' });
   const finished = await debug('finish');
   assert.equal(finished.calibration_required, false);
   await until(async () => !(await call('robot.hardware')).calibration_required, 'normal state did not resume');
-  assert.equal(JSON.parse(await readFile(calibration, 'utf8')).commissioning_pending, undefined);
+  const committed = JSON.parse(await readFile(calibration, 'utf8'));
+  assert.equal(committed.commissioning_pending, undefined);
+  assert.deepEqual(committed.joints, adjusted.joints);
+  await stop(); await start();
+  assert.equal((await call('robot.hardware')).calibration_required, false, 'only completed calibration survives restart');
   await stop();
 
   await start(['--port', '/dev/ttyS7']);

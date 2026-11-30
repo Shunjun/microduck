@@ -77,8 +77,9 @@ fn prepare_profile<B: RegisterBus>(
 }
 
 impl Controller {
-    /// Persist first, then apply. Failed application leaves the durable desired profile
-    /// available for startup retry; the backend blocks all motion until verification.
+    /// Stage the desired profile before applying it. Commissioning keeps it in the
+    /// volatile draft; ordinary maintenance persists it for startup retry. Failed
+    /// hardware application keeps motion blocked until successful verification.
     pub(super) fn persist_centered<T: duck_control::RobotIo>(
         &mut self,
         path: &Path,
@@ -109,15 +110,15 @@ impl Controller {
         });
         let pose = serde_json::from_value(document["commissioning_reference_ticks"].clone()).ok();
         let (centered, pose) = normalize(joints, offsets, pose)?;
-        document["joints"] = settings_document(path, &centered)?["joints"].clone();
+        document["joints"] = settings_document_in(document.clone(), &centered)?["joints"].clone();
         if let Some(pose) = pose {
             document["commissioning_reference_ticks"] = json!(pose);
         }
-        save_step(path, document, pending)?;
+        self.store_document(path, document, pending)?;
         self.status.settings = centered;
         self.status.reference_ticks = pose;
         self.status.candidate = None;
-        self.status.saved = Some(path.display().to_string());
+        self.status.saved = self.draft.is_none().then(|| path.display().to_string());
         self.device(io, DeviceOp::Configure { joints: centered })?;
         self.last_read = None;
         self.status.readings.clear();

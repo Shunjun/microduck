@@ -73,23 +73,7 @@ impl Controller {
         if !self.status.calibration_required {
             return Err("reference preparation is for commissioning only".into());
         }
-        let mut document = calibration_document(path)?;
-        // Resuming a wizard must not translate already collected evidence or keep
-        // recentering whenever the browser refreshes or revisits the serial step.
-        if self.status.reference_ticks.is_some() || self.status.joint_calibrated.iter().any(|v| *v)
-        {
-            return Ok(());
-        }
-        let prepared = document["commissioning_midpoint_prepared"] == json!(true);
-        if prepared
-            && self
-                .status
-                .settings
-                .iter()
-                .any(|j| j.offset_ticks.is_none())
-        {
-            return Err("prepared midpoint profile is incomplete".into());
-        }
+        let mut document = self.document(path)?;
         self.target = None;
         self.status.moving = false;
         self.status.mode = Mode::Off;
@@ -103,31 +87,23 @@ impl Controller {
         self.samples.clear();
         self.device(io, DeviceOp::Read)?;
         let ticks = self.positions()?;
-        if prepared {
-            // A previous attempt may have persisted the desired offsets but failed
-            // during application. Replay those absolute values, never recalculate.
-            self.device(
-                io,
-                DeviceOp::Configure {
-                    joints: self.status.settings,
-                },
-            )?;
-            self.device(io, DeviceOp::Read)?;
-            self.positions()?;
-            return Ok(());
-        }
         //Compatible: XL330 has no Feetech register-31 coordinate offset. Retain
         // its existing reference-first flow when all healthy readings lack it.
-        if self
+        let has_offsets = self
             .status
             .readings
             .iter()
-            .all(|r| r.offset_ticks.is_none())
-        {
-            return Ok(());
-        }
+            .any(|r| r.offset_ticks.is_some());
+        let mut restore = self
+            .draft
+            .as_ref()
+            .map(|d| d.restore)
+            .unwrap_or(self.status.settings);
         let mut joints = duck_control::servo_debug::settings();
         for (i, joint) in joints.iter_mut().enumerate() {
+            if !has_offsets {
+                continue;
+            }
             let observed = self
                 .status
                 .readings
@@ -137,6 +113,9 @@ impl Controller {
                 .ok_or_else(|| {
                     format!("servo {}: position offset readback unavailable", joint.id)
                 })?;
+            if self.draft.is_none() {
+                restore[i].offset_ticks = Some(observed);
+            }
             let temporary = JointSetting {
                 zero_ticks: Some(ticks[i]),
                 ..*joint
@@ -146,9 +125,26 @@ impl Controller {
                 .0
                 .offset_ticks;
         }
-        document["commissioning_midpoint_prepared"] = json!(true);
-        // Store absolute offsets durably before any register writes. No direction,
-        // limits or model zero are invented by this temporary centering operation.
+        for key in [
+            "commissioning_reference_ticks",
+            "commissioning_joint_calibrated",
+            "commissioning_mirrored",
+            "commissioning_midpoint_prepared",
+        ] {
+            document
+                .as_object_mut()
+                .ok_or("invalid calibration document")?
+                .remove(key);
+        }
+        self.draft = Some(draft::Draft {
+            document: document.clone(),
+            restore,
+        });
+        self.status.reference_ticks = None;
+        self.status.joint_calibrated = [false; NUM_JOINTS];
+        self.status.mirrored = [false; NUM_JOINTS];
+        self.status.candidate = None;
+        // RAM-only offsets and a volatile draft; Finish is the sole disk commit.
         self.persist_centered(path, io, joints, document, true)?;
         self.positions()?;
         Ok(())
@@ -302,7 +298,7 @@ impl Controller {
         done: [bool; NUM_JOINTS],
         mirrored: [bool; NUM_JOINTS],
     ) -> Result<(), String> {
-        let mut document = settings_document(path, &joints)?;
+        let mut document = self.settings_document(path, &joints)?;
         document["commissioning_reference_ticks"] = json!(pose);
         document["commissioning_joint_calibrated"] = json!(done);
         document["commissioning_mirrored"] = json!(mirrored);
@@ -364,17 +360,21 @@ mod tests {
         (dir, hub, c, io)
     }
     #[test]
-    fn prepare_centers_boundary_position_without_claiming_calibration_or_repeating() {
+    fn preparation_resets_all_joints_and_existing_evidence_without_touching_disk() {
         let (_d, h, mut c, mut io) = prepare();
-        io.simulate_servo_position(JOINT_IDS[0], 4080).unwrap();
-        c.execute(
+        save_settings(
             &h.path,
-            &mut io,
-            serde_json::from_value(json!({"op":"reference_prepare"})).unwrap(),
+            &duck_control::servo_debug::SimDevice::default().joints,
+            true,
         )
         .unwrap();
-        assert_eq!(c.positions().unwrap()[0], 2048);
-        assert_eq!(c.status.mode, Mode::Off);
+        let saved = std::fs::read(&h.path).unwrap();
+        c.status.reference_ticks = Some([100; NUM_JOINTS]);
+        c.status.joint_calibrated = [true; NUM_JOINTS];
+        io.simulate_servo_position(JOINT_IDS[0], 4080).unwrap();
+        c.execute(&h.path, &mut io, Request::ReferencePrepare)
+            .unwrap();
+        assert_eq!(c.positions().unwrap(), [2048; NUM_JOINTS]);
         assert!(c.status.reference_ticks.is_none());
         assert!(c.status.joint_calibrated.iter().all(|v| !v));
         assert!(
@@ -383,93 +383,56 @@ mod tests {
                 .iter()
                 .all(|j| j.zero_ticks.is_none() && j.direction.is_none() && j.min_ticks.is_none())
         );
-        let saved = std::fs::read(&h.path).unwrap();
-        assert_eq!(c.status.settings[0].offset_ticks, Some(2032));
-        io.simulate_servo_position(JOINT_IDS[0], 2248).unwrap();
-        c.execute(
-            &h.path,
-            &mut io,
-            serde_json::from_value(json!({"op":"reference_prepare"})).unwrap(),
-        )
-        .unwrap();
-        c.device(&mut io, DeviceOp::Read).unwrap();
-        assert_eq!(c.positions().unwrap()[0], 2248);
         assert_eq!(std::fs::read(&h.path).unwrap(), saved);
+        io.simulate_servo_position(JOINT_IDS[0], 2248).unwrap();
+        c.execute(&h.path, &mut io, Request::ReferencePrepare)
+            .unwrap();
+        assert_eq!(
+            c.positions().unwrap()[0],
+            2048,
+            "every explicit re-entry resets the temporary midpoint"
+        );
+        assert_eq!(std::fs::read(&h.path).unwrap(), saved);
+        c.execute(&h.path, &mut io, Request::Exit).unwrap();
+        assert_eq!(std::fs::read(&h.path).unwrap(), saved);
+    }
+    #[test]
+    fn initial_temporary_calibration_never_creates_a_file_before_finish() {
+        let (_d, h, mut c, mut io) = prepare();
+        c.execute(&h.path, &mut io, Request::ReferencePrepare)
+            .unwrap();
+        assert!(!h.path.exists());
+        c.status.reference_ticks = Some([2048; NUM_JOINTS]);
         c.execute(
             &h.path,
             &mut io,
-            Request::Mode {
-                mode: Mode::Follow,
-                p: 20,
+            Request::JointCalibration {
+                id: JOINT_IDS[0],
+                direction: Some(1),
+                direction_start_ticks: None,
+                positive_ticks: None,
+                negative_ticks: None,
+                min_ticks: 1800,
+                max_ticks: 2300,
+                mirror: true,
             },
         )
         .unwrap();
-        assert_eq!(c.target.unwrap()[0], 2248.);
-    }
-    #[test]
-    fn prepared_absolute_offsets_survive_controller_restart() {
-        let (_d, h, mut c, mut io) = prepare();
-        io.simulate_servo_position(JOINT_IDS[0], 4080).unwrap();
-        c.execute(&h.path, &mut io, Request::ReferencePrepare)
-            .unwrap();
-        let saved = std::fs::read(&h.path).unwrap();
-        let mut restarted = Controller::new(&h);
-        let mut fake = FakeIo::new();
-        fake.debug_device.readings[0].ticks = Some(4080);
-        let mut io = Safety::new(fake, SafetyConfig::default());
-        restarted.execute(&h.path, &mut io, Request::Enter).unwrap();
-        restarted
-            .execute(&h.path, &mut io, Request::ReferencePrepare)
-            .unwrap();
-        restarted.device(&mut io, DeviceOp::Read).unwrap();
-        assert_eq!(restarted.positions().unwrap()[0], 2048);
-        assert_eq!(std::fs::read(&h.path).unwrap(), saved);
-    }
-    #[test]
-    fn preparation_preserves_captured_evidence_and_rejects_incomplete_reads() {
-        let (_d, h, mut c, mut io) = prepare();
-        c.status.reference_ticks = Some([2048; NUM_JOINTS]);
-        c.execute(&h.path, &mut io, Request::ReferencePrepare)
-            .unwrap();
-        assert_eq!(c.status.reference_ticks, Some([2048; NUM_JOINTS]));
-        assert!(!h.path.exists());
-        c.status.reference_ticks = None;
-        let mut fake = FakeIo::new();
-        fake.debug_device.readings[0].error = Some("hardware status 2".into());
-        let mut io = Safety::new(fake, SafetyConfig::default());
+        c.execute(
+            &h.path,
+            &mut io,
+            Request::Units {
+                speed_rad_s_per_unit: 0.01,
+                current_ma_per_unit: 0.1,
+            },
+        )
+        .unwrap();
+        assert!(!h.path.exists(), "intermediate saves belong to the session");
+        assert!(c.execute(&h.path, &mut io, Request::Finish).is_err());
         assert!(
-            c.execute(&h.path, &mut io, Request::ReferencePrepare)
-                .is_err()
+            !h.path.exists(),
+            "invalid Finish must not write a partial profile"
         );
-        assert_eq!(c.status.mode, Mode::Off);
-        assert!(!h.path.exists());
-        let mut fake = FakeIo::new();
-        fake.debug_device.readings[0].offset_ticks = None;
-        let mut io = Safety::new(fake, SafetyConfig::default());
-        assert!(
-            c.execute(&h.path, &mut io, Request::ReferencePrepare)
-                .is_err()
-        );
-        assert!(!h.path.exists());
-    }
-    #[test]
-    fn persisted_preparation_retries_unapplied_offsets_without_recentring() {
-        let (_d, h, mut c, mut io) = prepare();
-        io.simulate_servo_position(JOINT_IDS[0], 4080).unwrap();
-        c.execute(&h.path, &mut io, Request::ReferencePrepare)
-            .unwrap();
-        let saved = std::fs::read(&h.path).unwrap();
-        // persist_centered installs the desired profile in controller memory before
-        // Configure. Model a failed/partial application by retaining old bus offsets.
-        let mut fake = FakeIo::new();
-        fake.debug_device.readings[0].ticks = Some(4080);
-        let mut io = Safety::new(fake, SafetyConfig::default());
-        c.execute(&h.path, &mut io, Request::ReferencePrepare)
-            .unwrap();
-        c.device(&mut io, DeviceOp::Read).unwrap();
-        assert_eq!(c.positions().unwrap()[0], 2048);
-        assert_eq!(c.status.settings[0].offset_ticks, Some(2032));
-        assert_eq!(std::fs::read(&h.path).unwrap(), saved);
     }
     #[test]
     fn direction_accepts_one_small_safe_side_and_rejects_noise_or_conflicts() {
