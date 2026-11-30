@@ -99,12 +99,13 @@ test('safe limits include the standard pose without depending on old direction s
   assert.equal(validGuidedEndpoints(-32768, 2187, 2048), false)
 })
 
-test('reference step advances only after enter and follow both succeed', async () => {
+test('reference step centers before follow and advances only after all operations succeed', async () => {
   const { startReferenceStep } = await import('../src/lib/commissioning.ts')
-  for (const failure of ['enter', 'follow', null]) {
+  for (const failure of ['enter', 'prepare', 'follow', null]) {
     const calls = []
     const actions = {
       enter: async () => { calls.push('enter'); if (failure === 'enter') throw Error('enter failed') },
+      prepare: async () => { calls.push('prepare'); if (failure === 'prepare') throw Error('prepare failed') },
       follow: async () => { calls.push('follow'); if (failure === 'follow') throw Error('follow failed') },
       advance: () => calls.push('advance'),
     }
@@ -113,10 +114,10 @@ test('reference step advances only after enter and follow both succeed', async (
       assert.equal(calls.includes('advance'), false)
     } else {
       await startReferenceStep(actions)
-      assert.deepEqual(calls, ['enter', 'follow', 'advance'])
+      assert.deepEqual(calls, ['enter', 'prepare', 'follow', 'advance'])
     }
   }
   const calls = []
-  await startReferenceStep({ follow: async () => calls.push('follow'), advance: () => calls.push('advance') })
-  assert.deepEqual(calls, ['follow', 'advance'])
+  await startReferenceStep({ prepare: async () => calls.push('prepare'), follow: async () => calls.push('follow'), advance: () => calls.push('advance') })
+  assert.deepEqual(calls, ['prepare', 'follow', 'advance'])
 })

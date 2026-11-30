@@ -66,11 +66,13 @@ export function validGuidedEndpoints(first: number | undefined, second: number |
 
 interface ReferenceStepActions {
   enter?: () => Promise<unknown>
+  prepare: () => Promise<unknown>
   follow: () => Promise<unknown>
   advance: () => void
 }
-export async function startReferenceStep({ enter, follow, advance }: ReferenceStepActions) {
+export async function startReferenceStep({ enter, prepare, follow, advance }: ReferenceStepActions) {
   await enter?.()
+  await prepare()
   await follow()
   advance()
 }

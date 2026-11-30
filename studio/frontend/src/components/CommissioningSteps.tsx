@@ -20,7 +20,7 @@ export function ReferenceCapture({ session }: StepProps) {
     <div className="flex min-h-96"><PoseView angles={state?.reference} label="标准姿态 · 请照此摆放实物" /></div>
     <Panel title="先保存标准零点" description="扶稳鸭子，按模型摆正并保持静止至少一秒。方向和限位将在下一步设置，无需提前填写。">
       <FieldGroup>
-        <p className="text-sm text-muted-foreground">此处先保存每颗舵机的标准姿态原始位置；确认关节方向后，系统会自动计算供运动模型使用的软件零位。</p>
+        <p className="text-sm text-muted-foreground">首次摆姿前，飞特舵机已将当前位置临时居中以腾出坐标余量，这不代表已完成零位标定。此处保存标准姿态读数；确认方向后，再把模型零位写入舵机偏移。</p>
         <Button disabled={!state?.active || busy || !fresh || state.readings.filter(r => r.ticks != null && !r.error).length !== 15}
           onClick={async () => {
             if (await confirm('保存当前标准零点？', '请确认实物与模型姿态一致且已经静止。重新采集会清除本次方向和限位标定，原文件会备份。'))

@@ -47,6 +47,7 @@ pub enum Request {
         id: u8,
         ticks: i32,
     },
+    ReferencePrepare,
     ReferenceCapture,
     FollowLimit {
         limit: u16,
@@ -705,6 +706,7 @@ impl Controller {
                 self.samples.clear();
                 self.device(io, DeviceOp::Read)?;
             }
+            Request::ReferencePrepare => self.prepare_reference(path, io)?,
             Request::ReferenceCapture => self.capture_reference(path, io)?,
             Request::JointCalibration {
                 id,
