@@ -59,7 +59,7 @@ async function start(extra = []) {
     catch { connection.destroy(); return false; }
   }, 'fake IPC socket never appeared');
   socket.on('data', data);
-  await call('hello', { api_version: 73, client: 'studio-commissioning-test' });
+  await call('hello', { api_version: 82, client: 'studio-commissioning-test' });
 }
 const debug = (op, fields = {}) => call('robot.servoDebug', { op, ...fields });
 
@@ -75,16 +75,39 @@ try {
   await until(async () => { try { await debug('enter'); return true; } catch { return false; } }, 'debug unavailable after port change');
   const scan = await debug('scan');
   assert.equal(scan.readings.filter(r => !r.error && r.ticks != null).length, 15);
-  await debug('settings', { joints: scan.settings.map(j => ({ ...j, direction: 1, min_ticks: 0, max_ticks: 4095 })) }); // Explicit simulator fixture, never real mechanical limits.
+  // Preparation opens headroom without inventing a model zero or moving the joint.
+  await debug('simulate_position', { id: 13, ticks: 4080 });
+  const prepared = await debug('reference_prepare');
+  assert.equal(prepared.readings.find(r => r.id === 13).ticks, 2048);
+  assert.equal(prepared.reference_ticks, null);
+  assert.ok(prepared.settings.every(j => j.zero_ticks == null && j.direction == null));
+  await debug('simulate_position', { id: 13, ticks: 2248 });
+  const repeated = await debug('reference_prepare');
+  assert.equal(repeated.readings.find(r => r.id === 13).ticks, 2248, 're-entry must not recenter again');
+  // Restore this simulator joint to its standard-pose coordinate for the capture fixture.
+  await debug('simulate_position', { id: 13, ticks: scan.readings.find(r => r.id === 13).ticks });
+  await debug('settings', { joints: prepared.settings.map(j => ({ ...j, direction: 1, min_ticks: 0, max_ticks: 4095 })) }); // Explicit simulator fixture, never real mechanical limits.
   await assert.rejects(debug('finish'), /calibration|missing|invalid|field/i);
   // Stationary capture deliberately needs a real sampling window, rather than synthetic timestamps.
   await pause(2200);
   await debug('capture'); await debug('save');
   const pose = JSON.parse(await readFile(calibration, 'utf8'));
+  const beforeZero = (await debug('scan')).readings.find(r => r.id === 13);
   await debug('set_zero', { id: 13, ticks: 2100 });
   const adjusted = JSON.parse(await readFile(calibration, 'utf8'));
   assert.deepEqual(adjusted.joints.filter(j => j.id !== 13), pose.joints.filter(j => j.id !== 13));
-  assert.equal(adjusted.joints.find(j => j.id === 13).zero_ticks, 2100);
+  const joint = adjusted.joints.find(j => j.id === 13);
+  const previous = pose.joints.find(j => j.id === 13);
+  const shift = 2048 - 2100;
+  const expectedOffset = ((beforeZero.offset_ticks - shift + 2048) % 4096 + 4096) % 4096 - 2048;
+  assert.equal(joint.zero_ticks, 2048, 'model zero is normalized to the hardware midpoint');
+  assert.equal(joint.offset_ticks, expectedOffset, 'requested zero is represented by the hardware offset');
+  assert.equal(joint.min_ticks, previous.min_ticks + shift);
+  assert.equal(joint.max_ticks, previous.max_ticks + shift);
+  const afterZero = (await debug('scan')).readings.find(r => r.id === 13);
+  assert.equal(afterZero.offset_ticks, joint.offset_ticks, 'saved offset must match live readback');
+  assert.equal(afterZero.torque, false, 'zero edits must leave the joint unloaded');
+  assert.equal(afterZero.ticks - 2048, beforeZero.ticks - 2100, 'normalization must preserve the requested physical angle');
   assert.ok((await readdir(work)).some(name => name.endsWith('.bak')));
   await debug('units', { speed_rad_s_per_unit: .01, current_ma_per_unit: .1 }); // Simulator values only.
   await debug('imu_capture', { mount: [1, 0, 0, 0] }); await debug('imu_save');

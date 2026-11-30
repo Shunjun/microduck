@@ -126,8 +126,10 @@ export function Wizard({ info, refresh, done }: WizardProps) {
   }
   async function next() {
     if (step === 0) {
+      if (!(await confirm('进入摆姿标定？', '请先扶稳鸭子。首次摆姿前会暂时卸力，将飞特舵机当前位置临时居中，再恢复柔顺跟随；此操作不会驱动关节转动。'))) return
       await act(() => startReferenceStep({
         enter: state?.active ? undefined : () => run('enter'),
+        prepare: () => run('reference_prepare'),
         follow: () => run('mode', { mode: 'follow', p: state?.p ?? 20 }),
         advance: () => setStep(1),
       }), '已进入柔顺跟随，请扶稳实物并摆成标准姿态')

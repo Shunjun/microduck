@@ -685,7 +685,9 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// API 78 allows single-sided direction evidence and fake-only manual joint input.
 /// API 79 separates the captured direction start from the standard pose.
 /// API 80 accepts an explicit commissioning direction without measured direction samples.
-pub const API_VERSION: u32 = 81;
+/// API 81 persists Feetech hardware midpoint offsets.
+/// API 82 adds reference_prepare before first-pose following; update robotd and Studio together.
+pub const API_VERSION: u32 = 82;
 
 /// The observation width every policy this robot family runs is built against.
 ///

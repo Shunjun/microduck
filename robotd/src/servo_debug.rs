@@ -17,6 +17,7 @@ use std::{
 };
 use tokio::sync::oneshot;
 mod commissioning;
+mod encoder_fault;
 mod follow;
 pub(crate) mod hardware_zero;
 
@@ -46,6 +47,7 @@ pub enum Request {
         id: u8,
         ticks: i32,
     },
+    ReferencePrepare,
     ReferenceCapture,
     FollowLimit {
         limit: u16,
@@ -317,6 +319,7 @@ pub struct Controller {
     target: Option<[f64; NUM_JOINTS]>,
     follow: [Option<follow::Follow>; NUM_JOINTS],
     output_limits: [Option<u16>; NUM_JOINTS],
+    encoder_fault: encoder_fault::Guard,
 }
 impl Controller {
     pub fn new(hub: &Hub) -> Self {
@@ -334,6 +337,7 @@ impl Controller {
             target: None,
             follow: [None; NUM_JOINTS],
             output_limits: [None; NUM_JOINTS],
+            encoder_fault: encoder_fault::Guard::default(),
         }
     }
     pub fn may_hold(&self) -> bool {
@@ -377,6 +381,31 @@ impl Controller {
             self.status.readings = readings;
             self.status.sampled_ms = self.started.elapsed().as_millis() as u64;
             self.last_read = Some(Instant::now());
+            if self.status.mode == Mode::Follow && !self.status.moving {
+                let pending = self.encoder_fault.pending();
+                if self
+                    .encoder_fault
+                    .observe(&self.status.readings, Instant::now())?
+                {
+                    if !pending {
+                        tracing::warn!(target: "servo_debug_diagnostic",
+                    readings = %serde_json::to_string(&self.status.readings).unwrap_or_default(),
+                    "Encoder status 0x02; retaining output and pausing follow targets");
+                    }
+                    self.status.error = Some(encoder_fault::WARNING.into());
+                    self.samples.clear();
+                    for state in self.follow.iter_mut().flatten() {
+                        state.interrupt();
+                    }
+                    return Ok(());
+                }
+                if pending {
+                    tracing::info!(target: "servo_debug_diagnostic", "Encoder feedback recovered; resuming follow");
+                    if self.status.error.as_deref() == Some(encoder_fault::WARNING) {
+                        self.status.error = None;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -438,6 +467,13 @@ impl Controller {
         io: &mut duck_control::safety::Safety<T>,
         allow_enter: bool,
     ) -> bool {
+        // Check the wall-clock bound even when queued requests would postpone polling.
+        let expired = self.encoder_fault.expired(Instant::now());
+        if expired {
+            self.status.error =
+                Some(self.motion_failed(io, "encoder status 0x02 persisted for 200ms".into()));
+            *hub.latest.lock().unwrap() = self.status.clone();
+        }
         let pending = hub.queue.lock().unwrap().pop_front();
         if let Some(pending) = pending
             && !pending.reply.is_closed()
@@ -453,12 +489,26 @@ impl Controller {
                     | Request::ReferenceCapture
                     | Request::JointCalibration { .. }
             );
-            let mut result = if !allow_enter && matches!(pending.request, Request::Enter) {
+            let paused = (expired || self.encoder_fault.pending())
+                && !matches!(
+                    pending.request,
+                    Request::Status
+                        | Request::Exit
+                        | Request::Torque { on: false, .. }
+                        | Request::Mode {
+                            mode: Mode::Off,
+                            ..
+                        }
+                );
+            let mut result = if paused {
+                Err(encoder_fault::WARNING.into())
+            } else if !allow_enter && matches!(pending.request, Request::Enter) {
                 Err("cannot enter debug during shutdown/rest".into())
             } else {
                 self.execute(&hub.path, io, pending.request)
             };
             if result.is_err()
+                && !paused
                 && (self.may_hold
                     || self.status.mode != Mode::Off
                     || self.output_limits.iter().any(Option::is_some))
@@ -497,6 +547,9 @@ impl Controller {
         {
             let result = (|| {
                 self.device(io, DeviceOp::Read)?;
+                if self.encoder_fault.pending() {
+                    return Ok(());
+                }
                 match io.debug_imu() {
                     Ok(sample) => {
                         let now = Instant::now();
@@ -653,6 +706,7 @@ impl Controller {
                 self.samples.clear();
                 self.device(io, DeviceOp::Read)?;
             }
+            Request::ReferencePrepare => self.prepare_reference(path, io)?,
             Request::ReferenceCapture => self.capture_reference(path, io)?,
             Request::JointCalibration {
                 id,
@@ -1552,7 +1606,7 @@ mod workflow_tests {
             r.torque = Some(true);
             r.output_limit = Some(250);
         }
-        fake.debug_device.readings[7].error = Some("hardware status 2".into());
+        fake.debug_device.readings[7].error = Some("hardware status 4".into());
         let mut io = Safety::new(fake, SafetyConfig::default());
         c.tick(&h, &mut io, true);
         assert_eq!(c.status.mode, Mode::Off);
@@ -1563,7 +1617,7 @@ mod workflow_tests {
                 .error
                 .as_ref()
                 .unwrap()
-                .contains("hardware status 2")
+                .contains("hardware status 4")
         );
         c.device(&mut io, DeviceOp::Read).unwrap();
         assert!(
