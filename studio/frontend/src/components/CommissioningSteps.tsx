@@ -65,7 +65,7 @@ function SimulatedJoint({ session, id, reference }: SimulatedJointProps) {
 export function JointGuide({ session }: StepProps) {
   const { state, busy, fresh, run } = session
   const { act } = useFeedback()
-  const [index, setIndex] = useState<number>(jointDisplayOrder[0])
+  const [index, setIndex] = useState<number>(() => jointDisplayOrder.find(i => state && !state.joint_calibrated[i]) ?? jointDisplayOrder[0])
   const [stage, setStage] = useState<Stage>('positive')
   const [measurements, setMeasurements] = useState<Record<number, Measurements>>({})
   const [fraction, setFraction] = useState(0)

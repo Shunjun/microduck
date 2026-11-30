@@ -62,9 +62,10 @@ export function DebugPage({
         {scan}
       </div>
       <DebugNotices session={session} />
+      {state && !state.active && <p role="status" className="text-sm text-muted-foreground">请先开启调试模式，下方功能当前不可用。</p>}
       {!state && !session.error && <Skeleton className="h-36 w-full" />}
       {state && (
-        <>
+        <fieldset disabled={!state.active || busy} inert={!state.active || undefined} className="flex min-w-0 flex-col gap-4 disabled:opacity-60">
           {!settingsOnly &&
             (page === 'calibration' ? (
               <>
@@ -95,7 +96,7 @@ export function DebugPage({
             selected={settingsOnly ? undefined : selected}
             onSelect={settingsOnly ? undefined : setSelected}
           />
-        </>
+        </fieldset>
       )}
     </div>
   )

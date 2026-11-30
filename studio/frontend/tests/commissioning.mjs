@@ -121,3 +121,28 @@ test('reference step centers before follow and advances only after all operation
   await startReferenceStep({ prepare: async () => calls.push('prepare'), follow: async () => calls.push('follow'), advance: () => calls.push('advance') })
   assert.deepEqual(calls, ['prepare', 'follow', 'advance'])
 })
+
+test('debug session switch exits the session rather than merely unloading', async () => {
+  const { setDebugEnabled } = await import('../src/lib/commissioning.ts')
+  const calls = []
+  const run = async (op, fields) => { calls.push([op, fields]) }
+  await setDebugEnabled(false, true, 20, { run })
+  assert.deepEqual(calls.map(c => c[0]), ['exit'])
+  calls.length = 0
+  await setDebugEnabled(true, true, 20, { run, started: () => calls.push(['started']) })
+  assert.deepEqual(calls.map(c => c[0]), ['enter', 'reference_prepare', 'mode', 'started'])
+  assert.deepEqual(calls[2][1], { mode: 'follow', p: 20 })
+  calls.length = 0
+  await assert.rejects(setDebugEnabled(true, true, 20, { run: async op => { calls.push(op); if (op === 'reference_prepare') throw Error('failed') } }), /failed/)
+  assert.deepEqual(calls, ['enter', 'reference_prepare'])
+})
+test('resume comes from the robot temporary draft, not a previous browser step', async () => {
+  const { resumeCalibrationStep } = await import('../src/lib/commissioning.ts')
+  const state = { active: true, calibration_temporary: true, reference_ticks: null, joint_calibrated: Array(15).fill(false), imu_mount: null, imu_candidate: null }
+  assert.equal(resumeCalibrationStep(state), 1)
+  assert.equal(resumeCalibrationStep({...state, reference_ticks:Array(15).fill(2048)}), 2)
+  assert.equal(resumeCalibrationStep({...state, reference_ticks:Array(15).fill(2048), joint_calibrated:Array(15).fill(true)}), 3)
+  assert.equal(resumeCalibrationStep({...state, reference_ticks:Array(15).fill(2048), joint_calibrated:Array(15).fill(true), imu_mount:[1,0,0,0]}), 4)
+  assert.equal(resumeCalibrationStep({...state, active:false}), 0)
+  assert.equal(resumeCalibrationStep({...state, calibration_temporary:false}), 0)
+})

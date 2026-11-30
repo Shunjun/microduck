@@ -136,6 +136,7 @@ impl Controller {
                 .ok_or("invalid calibration document")?
                 .remove(key);
         }
+        self.status.calibration_temporary = true;
         self.draft = Some(draft::Draft {
             document: document.clone(),
             restore,

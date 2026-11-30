@@ -38,6 +38,7 @@ export interface Reading {
 }
 
 export interface DebugState {
+  calibration_temporary: boolean
   active: boolean
   simulated: boolean
   mode: 'off' | 'hold' | 'follow'

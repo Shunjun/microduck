@@ -82,7 +82,7 @@ export function useDebug() {
       clearTimeout(timer)
     }
   }, [apply])
-  async function run(op: string, fields: Record<string, unknown> = {}) {
+  const run = useCallback(async (op: string, fields: Record<string, unknown> = {}) => {
     if (locked.current) throw Error('请等待当前操作完成')
     locked.current = true
     ++version.current
@@ -95,7 +95,7 @@ export function useDebug() {
       locked.current = false
       if (live.current) setBusy(false)
     }
-  }
+  }, [apply])
   return { state, error, busy, fresh, run }
 }
 export type DebugSession = ReturnType<typeof useDebug>

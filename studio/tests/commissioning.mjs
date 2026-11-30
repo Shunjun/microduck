@@ -1,6 +1,6 @@
 // End-to-end IPC against explicitly fake IO. Requires `cargo build -p robotd` first.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, readFile, writeFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -59,7 +59,12 @@ async function start(extra = []) {
     catch { connection.destroy(); return false; }
   }, 'fake IPC socket never appeared');
   socket.on('data', data);
-  await call('hello', { api_version: 83, client: 'studio-commissioning-test' });
+  await call('hello', { api_version: 84, client: 'studio-commissioning-test' });
+}
+function ctl(args) {
+  const r = spawnSync(fileURLToPath(new URL('../../target/debug/robotctl', import.meta.url)), ['--robot-socket', socketPath, ...args], { encoding:'utf8', timeout:15000 });
+  assert.equal(r.status, 0, r.stderr || String(r.error));
+  return JSON.parse(r.stdout);
 }
 const debug = (op, fields = {}) => call('robot.servoDebug', { op, ...fields });
 
@@ -67,6 +72,10 @@ try {
   await writeFile(params, '[bus]\ndriver="feetech1910"\nport="/dev/ttyS0"\n[policy]\nenabled=false\ngain=180\n[safety]\ngain_limp=40\n[audio]\nenabled=false\n');
   await start();
   assert.equal((await call('robot.hardware')).calibration_required, true);
+  assert.equal(ctl(['debug','status','--json']).active, false);
+  assert.equal(ctl(['debug','enter','--yes','--json']).active, true);
+  assert.equal((await debug('status')).active, true, 'CLI and Studio IPC share the session');
+  assert.equal(ctl(['robot','debug','exit','--yes','--json']).active, false);
   const before = await readFile(params, 'utf8');
   await assert.rejects(call('robot.setHardware', { servo_driver: 'feetech1910', port: '/dev/ttyS2', normal_p: 255 }), /P/);
   assert.equal(await readFile(params, 'utf8'), before, 'invalid combined settings must not partially save the port');
@@ -80,6 +89,7 @@ try {
   const prepared = await debug('reference_prepare');
   assert.equal(prepared.readings.find(r => r.id === 13).ticks, 2048);
   assert.equal(prepared.reference_ticks, null);
+  assert.equal(prepared.calibration_temporary, true);
   assert.ok(prepared.settings.every(j => j.zero_ticks == null && j.direction == null));
   await debug('simulate_position', { id: 13, ticks: 2248 });
   let repeated = await debug('reference_prepare');
@@ -87,6 +97,7 @@ try {
   await assert.rejects(readFile(calibration), { code: 'ENOENT' });
   await debug('exit');
   const cancelled = await debug('status');
+  assert.equal(cancelled.calibration_temporary, false);
   assert.ok(cancelled.settings.every(j => j.offset_ticks === 0), 'cancel preserves restored observed offsets for the next Enter');
   await assert.rejects(readFile(calibration), { code: 'ENOENT' });
   await debug('enter');
@@ -131,6 +142,7 @@ try {
   await assert.rejects(readFile(calibration), { code: 'ENOENT' });
   const finished = await debug('finish');
   assert.equal(finished.calibration_required, false);
+  assert.equal(finished.calibration_temporary, false);
   await until(async () => !(await call('robot.hardware')).calibration_required, 'normal state did not resume');
   const committed = JSON.parse(await readFile(calibration, 'utf8'));
   assert.equal(committed.commissioning_pending, undefined);

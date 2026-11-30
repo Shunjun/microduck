@@ -76,3 +76,25 @@ export async function startReferenceStep({ enter, prepare, follow, advance }: Re
   await follow()
   advance()
 }
+
+interface DebugSwitchActions {
+  run: (op: string, fields?: Record<string, unknown>) => Promise<unknown>
+  started?: () => void
+}
+export async function setDebugEnabled(enabled: boolean, commissioning: boolean, p: number, { run, started }: DebugSwitchActions) {
+  if (!enabled) { await run('exit'); return }
+  await run('enter')
+  if (commissioning) {
+    await run('reference_prepare')
+    await run('mode', { mode: 'follow', p })
+  }
+  started?.()
+}
+export function resumeCalibrationStep(state: DebugState | null) {
+  if (!state?.active || !state.calibration_temporary) return 0
+  if (!state.reference_ticks) return 1
+  if (!guidedJointsReady(state)) return 2
+  const mount = state.imu_mount
+  if (state.imu_candidate || !mount || mount.length !== 4 || !mount.every(Number.isFinite) || Math.abs(mount.reduce((sum, x) => sum + x*x, 0) - 1) > 1e-6) return 3
+  return 4
+}

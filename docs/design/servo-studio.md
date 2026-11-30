@@ -23,9 +23,26 @@ status 即时读取最近快照，其余命令进入容量 8 的队列。控制�
 
 API 83 起，进入中位标定后使用 robotd 会话内草稿：标准姿态、方向、限位、IMU 和单位的中间保存均不写配置文件。`finish` 先校验完整草稿、确认卸力，再一次性备份并原子提交文件，随后重新打开正常 IO、清除运动意图；完成不自动使能。取消、串口重连或正常关闭时，先卸力并通过旧总线恢复进入前的实际偏移，再丢弃草稿；重连恢复失败则保留旧总线重试。异常断电/强制终止无法保证 RAM 恢复，未保存数据不会在重启后续用，必须重新进入标定。普通已完成配置的单关节维护仍按原来的即时保存流程。端口/驱动等硬件连接配置独立于本轮关节标定草稿。
 
+### 命令行调试入口
+
+`robotctl debug` 与 `robotctl robot debug` 使用同一组命令，直接调用 `robot.servoDebug`，不经 Studio、不打开串口：
+
+```sh
+sudo robotctl debug status --json
+sudo robotctl debug enter --yes
+sudo robotctl debug scan --json
+sudo robotctl debug mode follow --p 20 --yes
+sudo robotctl debug mode off --yes
+sudo robotctl debug exit --yes
+```
+
+`off` 只卸力，调试会话仍在；`exit` 才真正退出并取消未完成草稿，解除更新预检的调试会话阻止。修改命令必须显式传 `--yes`，CLI 不弹交互提示。`mode` 未传 P 时读取 robotd 当前调试 P，不另设默认。`prepare` 开始新一轮临时中位、`capture` 采集标准姿态、`finish` 完成并落盘。高级操作通过 JSON 对象转发，例如 `sudo robotctl debug request '{"op":"position","id":31,"ticks":2100}' --yes`；参数和可执行状态始终由 robotd 校验。
+
+网页顶部“调试模式”开关读写真实会话开关，关闭时下方调试/标定功能禁用；关闭临时标定会明确提示取消草稿。API 84 的 `calibration_temporary` 标记会话内草稿，页面刷新据此及参考姿态、关节完成标记、IMU 状态恢复步骤，只读恢复不会调用进入或重新居中。已有串口配置在后台只读 Probe，成功后可直接下一步；下一步再读一次确认连接，未修改配置时不调用保存。
+
 ## 标定
 
-首次装机向导按以下顺序进行，当前协议版本 83，robotd 与 Studio 必须同时更新：
+首次装机向导按以下顺序进行，当前协议版本 84，robotd 与 Studio 必须同时更新：
 
 1. **串口验证**：同一配置框内点击“保存并验证”，先保存硬件配置，等待端口重连后由 `probe`
    在控制线程只读验证实际舵机响应。成功只显示舵机数量，不展示第一步的关节读数表。

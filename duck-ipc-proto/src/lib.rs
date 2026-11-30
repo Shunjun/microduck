@@ -688,7 +688,8 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// API 81 persists Feetech hardware midpoint offsets.
 /// API 82 adds reference_prepare before first-pose following; update robotd and Studio together.
 /// API 83 keeps midpoint commissioning volatile until Finish and resets every joint on entry.
-pub const API_VERSION: u32 = 83;
+/// API 84 exposes calibration_temporary for browser-independent wizard resume.
+pub const API_VERSION: u32 = 84;
 
 /// The observation width every policy this robot family runs is built against.
 ///

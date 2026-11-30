@@ -99,6 +99,7 @@ pub enum Mode {
 }
 #[derive(Clone, Serialize)]
 pub struct Status {
+    pub calibration_temporary: bool,
     pub calibration_required: bool,
     pub calibration_error: Option<String>,
     pub speed_rad_s_per_unit: Option<f64>,
@@ -163,6 +164,7 @@ impl Status {
             }
         });
         Self {
+            calibration_temporary: false,
             calibration_required: bootstrap,
             calibration_error,
             speed_rad_s_per_unit: document["speed_rad_s_per_unit"].as_f64(),
@@ -787,6 +789,7 @@ impl Controller {
                     write_document(path, &doc)?;
                 }
                 self.draft = None;
+                self.status.calibration_temporary = false;
                 self.status.active = false;
                 self.status.mode = Mode::Off;
             }
