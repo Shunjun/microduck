@@ -2621,6 +2621,30 @@ async fn confirm_unloaded<T: RobotIo>(safety: &mut Safety<T>, state: &RobotState
     }
 }
 
+/// Do not lose the original RAM offsets when a temporary calibration bus reopens.
+async fn restore_debug_before_release<T: RobotIo>(
+    controller: &mut servo_debug::Controller,
+    safety: &mut Safety<T>,
+    state: &RobotState,
+) {
+    loop {
+        match controller.restore_before_release(&state.servo_debug.path, safety) {
+            Ok(()) => return,
+            Err(error) => {
+                tracing::warn!(%error, "Temporary calibration restore failed; retaining old bus for retry");
+                state.hardware.publish(
+                    "unload_failed",
+                    Some(format!("cannot restore temporary calibration: {error}")),
+                );
+            }
+        }
+        if state.shutdown.load(Ordering::Relaxed) {
+            return;
+        }
+        tokio::time::sleep(STARTUP_RETRY_INTERVAL).await;
+    }
+}
+
 /// Motor connections have a shorter lifetime than media readers and the active policy selections.
 struct ControlRuntime {
     params_path: PathBuf,
@@ -2804,6 +2828,7 @@ async fn run_io_session<T: RobotIo>(
         if controller.may_hold() {
             confirm_unloaded(&mut safety, &state).await;
         }
+        restore_debug_before_release(&mut controller, &mut safety, &state).await;
         return;
     }
     // Owned rather than borrowed from `params`, because neither the mode nor the slots stay
@@ -5147,6 +5172,7 @@ async fn run_io_session<T: RobotIo>(
             }
         }
     }
+    restore_debug_before_release(&mut debug_controller, &mut safety, &state).await;
     runtime.policy = Some((policy_params, slot_errors));
     if let Some(background) = runtime.background.as_mut() {
         background.pause();

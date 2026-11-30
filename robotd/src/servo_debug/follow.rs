@@ -3,7 +3,7 @@ use super::*;
 
 const PUSH_TICKS: i32 = 16;
 const PUSH_LOAD_PERCENT: f64 = 8.;
-const SOFT_LIMIT: u16 = 30;
+const SOFT_LIMIT: u16 = 40;
 const QUIET_TIME: Duration = Duration::from_millis(500);
 const MAX_SAMPLE_GAP: Duration = Duration::from_millis(200);
 const JITTER_TICKS: i32 = 2;
@@ -241,9 +241,9 @@ mod tests {
         fn servo_debug(&mut self, op: &DeviceOp) -> duck_control::io::Result<Vec<JointReading>> {
             self.log.borrow_mut().push(op.clone());
             if (self.fail == Some("cap")
-                && matches!(op, DeviceOp::OutputLimit { id: 20, limit: 30 }))
+                && matches!(op, DeviceOp::OutputLimit { id: 20, limit: 40 }))
                 || (self.fail == Some("goal")
-                    && self.fake.debug_device.readings[0].output_limit == Some(30)
+                    && self.fake.debug_device.readings[0].output_limit == Some(40)
                     && matches!(op, DeviceOp::FollowPosition { id: 20, .. }))
             {
                 return Err(duck_control::servo_debug::error(
@@ -564,7 +564,7 @@ mod tests {
         assert!(!c.status.follow_soft[1]);
         assert!(matches!(
             log.borrow()[0],
-            DeviceOp::OutputLimit { id: 20, limit: 30 }
+            DeviceOp::OutputLimit { id: 20, limit: 40 }
         ));
         assert!(matches!(
             log.borrow()[1],
@@ -601,7 +601,7 @@ mod tests {
         c.execute(&h.path, &mut io, Request::FollowLimit { limit: 800 })
             .unwrap();
         c.device(&mut io, DeviceOp::Read).unwrap();
-        assert_eq!(c.status.readings[0].output_limit, Some(30));
+        assert_eq!(c.status.readings[0].output_limit, Some(40));
         assert_eq!(c.status.readings[1].output_limit, Some(800));
         c.execute(&h.path, &mut io, Request::FollowLimit { limit: 30 })
             .unwrap();

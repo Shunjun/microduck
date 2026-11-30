@@ -50,7 +50,7 @@ function UnitSettings({ session }: { session: DebugSession }) {
             await run('units', { speed_rad_s_per_unit: s, current_ma_per_unit: c })
             setSpeed(null)
             setCurrent(null)
-          }, '速度和电流单位已保存')
+          }, '速度和电流单位已暂存')
         }}
       >
         <FieldGroup>
@@ -73,7 +73,7 @@ function UnitSettings({ session }: { session: DebugSession }) {
             />
           </div>
           <Button className="self-start" disabled={!state?.active || busy}>
-            保存换算单位
+            暂存换算单位
           </Button>
         </FieldGroup>
       </form>
@@ -126,7 +126,7 @@ export function Wizard({ info, refresh, done }: WizardProps) {
   }
   async function next() {
     if (step === 0) {
-      if (!(await confirm('进入摆姿标定？', '请先扶稳鸭子。首次摆姿前会暂时卸力，将飞特舵机当前位置临时居中，再恢复柔顺跟随；此操作不会驱动关节转动。'))) return
+      if (!(await confirm('进入摆姿标定？', '请先扶稳鸭子。每次进入都会暂时卸力，并清除本轮关节标定，将全部飞特舵机当前位置设为临时中位，再恢复柔顺跟随。完成前不写配置；取消会恢复进入前偏移。'))) return
       await act(() => startReferenceStep({
         enter: state?.active ? undefined : () => run('enter'),
         prepare: () => run('reference_prepare'),
@@ -163,7 +163,7 @@ export function Wizard({ info, refresh, done }: WizardProps) {
     {step === 1 && <ReferenceCapture session={session} />}
     {step === 2 && <>
       <JointGuide session={session} />
-      <p className="text-sm text-muted-foreground">已保存 {state?.joint_calibrated.filter(Boolean).length ?? 0} / 15 个关节（包括镜像项）。</p>
+      <p className="text-sm text-muted-foreground">已暂存 {state?.joint_calibrated.filter(Boolean).length ?? 0} / 15 个关节（包括镜像项）。</p>
       <JointTable session={session} edit={false} />
     </>}
     {step === 3 && <>
@@ -172,13 +172,17 @@ export function Wizard({ info, refresh, done }: WizardProps) {
     </>}
     {step === 4 && <>
       <UnitSettings session={session} />
-      <Panel title="完成前检查" description="验证保存的完整标定，卸力后重新打开普通控制。">
-        {problems.length ? <ul className="list-disc pl-5 text-sm">{problems.map(p => <li key={p}>{p}</li>)}</ul> : <p className="text-sm">标定数据已填写，等待 robotd 最终验证。</p>}
-        <Problem>{finishError || state?.calibration_error || info?.calibration_error}</Problem>
+      <Panel title="完成前检查" description="校验本轮暂存标定，完成后统一写入配置并保持卸力。">
+        {problems.length ? <ul className="list-disc pl-5 text-sm">{problems.map(p => <li key={p}>{p}</li>)}</ul> : <p className="text-sm">标定数据已暂存，完成后才写入配置。</p>}
+        <Problem>{finishError || (state ? state.calibration_error : info?.calibration_error)}</Problem>
       </Panel>
     </>}
     <div className="flex items-center justify-between gap-3">
       <Button variant="outline" disabled={step === 0 || busy || finishing} onClick={() => setStep(i => i - 1)}><ArrowLeft data-icon="inline-start" />上一步</Button>
+      {state?.active && <Button variant="ghost" disabled={busy || finishing} onClick={async () => {
+        if (!(await confirm('取消本轮标定？', '请先扶稳鸭子。关节会卸力并恢复进入前的偏移，本轮暂存修改将丢弃，原配置文件不变。'))) return
+        await act(async () => { await run('exit'); setStep(0); setImuSaved(false); setVerifiedAt(0) }, '本轮标定已取消，原配置未改动')
+      }}>取消本轮标定</Button>}
       {step < 4 ? <Button disabled={!allowed[step] || busy || (step > 0 && !state?.active)} onClick={next}>下一步<ArrowRight data-icon="inline-end" /></Button>
         : <Button disabled={busy || finishing || !serialReady || !state?.active || problems.length > 0} onClick={finish}>完成标定</Button>}
     </div>

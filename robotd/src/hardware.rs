@@ -37,12 +37,16 @@ impl MotorDriver {
 pub fn calibration_fields(path: &Path) -> Result<serde_json::Value> {
     let raw = std::fs::read(path)
         .map_err(|e| IoError::Bus(format!("read Feetech calibration {}: {e}", path.display())))?;
-    let mut value: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| {
+    let value: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| {
         IoError::Bus(format!(
             "invalid Feetech calibration {}: {e}",
             path.display()
         ))
     })?;
+    Ok(control_fields(value))
+}
+
+pub(crate) fn control_fields(mut value: serde_json::Value) -> serde_json::Value {
     //Compatible: operator annotations in existing profiles are not motion parameters.
     if let Some(object) = value.as_object_mut() {
         object.retain(|key, _| {
@@ -76,7 +80,14 @@ pub fn calibration_fields(path: &Path) -> Result<serde_json::Value> {
             }
         }
     }
-    Ok(value)
+    value
+}
+
+pub fn validate_document_for_finish(
+    path: &Path,
+    value: serde_json::Value,
+) -> Result<FeetechConfig> {
+    validate_fields(path, control_fields(value))
 }
 
 pub fn load_feetech_config(path: &Path) -> Result<FeetechConfig> {

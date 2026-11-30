@@ -17,6 +17,7 @@ use std::{
 };
 use tokio::sync::oneshot;
 mod commissioning;
+mod draft;
 mod encoder_fault;
 mod follow;
 pub(crate) mod hardware_zero;
@@ -320,6 +321,7 @@ pub struct Controller {
     follow: [Option<follow::Follow>; NUM_JOINTS],
     output_limits: [Option<u16>; NUM_JOINTS],
     encoder_fault: encoder_fault::Guard,
+    draft: Option<draft::Draft>,
 }
 impl Controller {
     pub fn new(hub: &Hub) -> Self {
@@ -338,6 +340,7 @@ impl Controller {
             follow: [None; NUM_JOINTS],
             output_limits: [None; NUM_JOINTS],
             encoder_fault: encoder_fault::Guard::default(),
+            draft: None,
         }
     }
     pub fn may_hold(&self) -> bool {
@@ -522,7 +525,8 @@ impl Controller {
                 self.status.calibration_required = false;
                 self.status.calibration_error = None;
             } else if persist && self.status.calibration_required {
-                self.status.calibration_error = crate::hardware::validate_for_finish(&hub.path)
+                self.status.calibration_error = self
+                    .validate_current(&hub.path)
                     .err()
                     .map(|e| e.to_string());
             }
@@ -747,19 +751,19 @@ impl Controller {
                         "speed and current conversion factors must be finite and positive".into(),
                     );
                 }
-                let mut doc = calibration_document(path)?;
+                let mut doc = self.document(path)?;
                 doc["speed_rad_s_per_unit"] = json!(speed_rad_s_per_unit);
                 doc["current_ma_per_unit"] = json!(current_ma_per_unit);
-                save_step(path, doc, self.status.calibration_required)?;
+                self.store_document(path, doc, self.status.calibration_required)?;
                 self.status.speed_rad_s_per_unit = Some(speed_rad_s_per_unit);
                 self.status.current_ma_per_unit = Some(current_ma_per_unit);
-                self.status.saved = Some(path.display().to_string());
+                self.status.saved = self.draft.is_none().then(|| path.display().to_string());
             }
             Request::Finish => {
-                crate::hardware::validate_for_finish(path).map_err(|e| e.to_string())?;
+                self.validate_current(path)?;
                 if self.status.candidate.is_some()
                     || self.status.imu_candidate.is_some()
-                    || load_settings(path)? != self.status.settings
+                    || self.current_settings(path)? != self.status.settings
                 {
                     return Err(
                         "save joint settings, pose and body IMU calibration before finishing"
@@ -775,13 +779,14 @@ impl Controller {
                         on: false,
                     },
                 )?;
-                let mut doc = calibration_document(path)?;
-                if doc
+                let mut doc = self.document(path)?;
+                let pending = doc
                     .as_object_mut()
-                    .is_some_and(|d| d.remove("commissioning_pending").is_some())
-                {
+                    .is_some_and(|d| d.remove("commissioning_pending").is_some());
+                if self.draft.is_some() || pending {
                     write_document(path, &doc)?;
                 }
+                self.draft = None;
                 self.status.active = false;
                 self.status.mode = Mode::Off;
             }
@@ -830,13 +835,13 @@ impl Controller {
                     .status
                     .imu_candidate
                     .ok_or("capture body IMU calibration first")?;
-                let mut v = calibration_document(path)?;
+                let mut v = self.document(path)?;
                 v["imu_mount"] = json!(mount);
-                save_step(path, v, self.status.calibration_required)?;
+                self.store_document(path, v, self.status.calibration_required)?;
                 io.debug_set_imu_mount(mount).map_err(|e| e.to_string())?;
                 self.status.imu_mount = Some(mount);
                 self.status.imu_candidate = None;
-                self.status.saved = Some(path.display().to_string());
+                self.status.saved = self.draft.is_none().then(|| path.display().to_string());
             }
             Request::Exit => {
                 self.target = None;
@@ -848,6 +853,7 @@ impl Controller {
                         on: false,
                     },
                 )?;
+                self.discard_draft(path, io)?;
                 self.status.active = false;
                 self.status.mode = Mode::Off;
                 self.target = None;
@@ -862,7 +868,7 @@ impl Controller {
                     .iter()
                     .position(|v| *v == id)
                     .ok_or("unknown joint")?;
-                let mut saved = load_settings(path).map_err(|e| {
+                let mut saved = self.current_settings(path).map_err(|e| {
                     format!("save the pose calibration before fine-tuning a zero: {e}")
                 })?;
                 if saved[i].zero_ticks.is_none() || saved[i].direction.is_none() {
@@ -882,7 +888,7 @@ impl Controller {
                 reference_target(saved[i], DEFAULT_POSITION[i])?;
                 // Preserve other unsaved session edits; only persist this joint's zero.
                 let previous = self.status.settings;
-                let document = settings_document(path, &saved)?;
+                let document = self.settings_document(path, &saved)?;
                 self.persist_centered(path, io, saved, document, self.status.calibration_required)?;
                 let mut session = previous;
                 for n in 0..NUM_JOINTS {
@@ -1121,7 +1127,7 @@ impl Controller {
                     .status
                     .candidate
                     .ok_or("capture the standard pose first")?;
-                let document = settings_document(path, &joints)?;
+                let document = self.settings_document(path, &joints)?;
                 self.persist_centered(
                     path,
                     io,
@@ -1156,8 +1162,13 @@ fn save_settings(
     save_step(path, settings_document(path, joints)?, pending)
 }
 fn settings_document(path: &Path, joints: &[JointSetting; NUM_JOINTS]) -> Result<Value, String> {
+    settings_document_in(calibration_document(path)?, joints)
+}
+fn settings_document_in(
+    mut v: Value,
+    joints: &[JointSetting; NUM_JOINTS],
+) -> Result<Value, String> {
     check_settings(joints)?;
-    let mut v = calibration_document(path)?;
     // Preserve device-specific metadata by ID, even when rebuilding a corrupt joint list.
     let old = v.get("joints").and_then(Value::as_array);
     let new: Vec<_> = joints
