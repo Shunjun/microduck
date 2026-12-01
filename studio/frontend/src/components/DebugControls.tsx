@@ -19,8 +19,9 @@ import type { DebugSession } from '@/lib/session'
 import type { Joint, DebugState } from '@/lib/model'
 import { labels, jointDisplayOrder } from '@/lib/motion'
 import { PoseView } from './PoseView'
+import { JointModeControl } from './JointModeControl'
 import { canEditZero, jointLimits, POSITION_MIN_TICKS, POSITION_MAX_TICKS } from '@/lib/calibration'
-import { referenceOffsetDegrees, debugModeRequest, setDebugEnabled } from '@/lib/commissioning'
+import { referenceOffsetDegrees, debugModeRequest, setDebugEnabled, jointMotionProblem, uniformJointMode, applyDebugGain } from '@/lib/commissioning'
 
 interface SessionProps {
   session: DebugSession
@@ -61,26 +62,29 @@ function Modes({ session, needsReference = false }: ModesProps) {
   const value = draft ?? String(state?.p ?? 20)
   const valid = value.trim() !== '' && Number.isInteger(Number(value)) && Number(value) >= 0 && Number(value) <= 254
   const { act } = useFeedback()
+  const batchMode = uniformJointMode(state?.joint_states)
   async function change(mode: DebugState['mode']) {
     if (await act(() => run('mode', debugModeRequest(mode, value, state?.p ?? 20)))) setDraft(null)
   }
   return <div className="flex flex-wrap items-center gap-3">
-    <ToggleGroup aria-label="姿态保持方式" type="single" variant="outline" size="sm"
-      disabled={!state?.active || busy} value={state?.mode || 'off'}
+    <span className="text-sm text-muted-foreground">批量保持方式</span>
+    <ToggleGroup aria-label="批量保持方式" type="single" variant="outline" size="sm"
+      disabled={!state?.active || busy} value={batchMode}
       onValueChange={v => { if (v === 'off' || v === 'hold' || v === 'follow') void change(v) }}>
       {Object.entries(modes).map(([mode, label]) => <ToggleGroupItem key={mode} value={mode}
         disabled={mode !== 'off' && ((needsReference && !state?.reference_prepared) || (mode === 'hold' && !state?.settings.every(jointLimits)))}>{label}</ToggleGroupItem>)}
     </ToggleGroup>
+    {state && !batchMode && <Badge variant="secondary">独立控制</Badge>}
     <form onSubmit={event => {
       event.preventDefault()
-      if (state?.active && state.mode !== 'off' && !busy) void change(state.mode)
+      if (state?.active && !busy && valid) void act(async () => { await applyDebugGain(run, value); setDraft(null) })
     }}>
       <Field orientation="horizontal" className="w-auto">
         <FieldLabel htmlFor="hold-gain">P</FieldLabel>
         <Input id="hold-gain" aria-label="调试 P" type="number" density="compact" className="w-20"
           min={0} max={254} step={1} required value={value} disabled={!state?.active || busy}
           onChange={event => setDraft(event.target.value)} />
-        <Button type="submit" size="sm" variant="outline" disabled={!state?.active || state.mode === 'off' || busy || !valid}>应用</Button>
+        <Button type="submit" size="sm" variant="outline" disabled={!state?.active || busy || !valid}>应用</Button>
       </Field>
     </form>
   </div>
@@ -98,7 +102,7 @@ export function JointTable({ session, selected, onSelect, edit = true, applied }
   const { act } = useFeedback()
   const [draft, setDraft] = useState<Record<number, Partial<Joint>>>({})
   if (!state) return null
-  const disabled = !state.active || busy || state.mode !== 'off'
+  const disabled = !state.active || busy || state.joint_states.length !== 15 || state.joint_states.some(joint => joint.mode !== 'off')
   const set = (id: number, change: Partial<Joint>) => {
     applied?.(false)
     setDraft((prev) => ({ ...prev, [id]: { ...prev[id], ...change } }))
@@ -140,7 +144,7 @@ export function JointTable({ session, selected, onSelect, edit = true, applied }
             {[
               '关节 / ID',
               '编码器',
-              '扭矩',
+              '运行模式 / 扭矩',
               'P',
               '输出上限',
               '电压 / 温度',
@@ -156,6 +160,7 @@ export function JointTable({ session, selected, onSelect, edit = true, applied }
             const joint = state.settings[i]
             const j = { ...joint, ...draft[joint.id] }
             const r = state.readings.find((v) => v.id === j.id)
+            const rowDisabled = !state.active || busy || state.joint_states.find(item => item.id === j.id)?.mode !== 'off'
             const angle =
               r?.ticks != null && joint.zero_ticks != null && joint.direction
                 ? (((r.ticks - joint.zero_ticks) * joint.direction * 360) / 4096).toFixed(1) + '°'
@@ -180,7 +185,10 @@ export function JointTable({ session, selected, onSelect, edit = true, applied }
                   </small>}
                   {!state.reference_ticks && <small className="block text-xs text-muted-foreground">{angle}</small>}
                 </TableCell>
-                <TableCell>{r?.torque == null ? '未知' : !r.torque ? '已卸力' : state.mode === 'follow' && state.follow_soft[i] ? '柔顺跟随' : '已使能'}</TableCell>
+                <TableCell>
+                  <JointModeControl session={session} id={j.id} label={labels[i]} />
+                  <small className="text-xs text-muted-foreground">{r?.torque == null ? '扭矩未知' : r.torque ? '已使能' : '已卸力'}</small>
+                </TableCell>
                 <TableCell>{r?.p ?? '—'}</TableCell>
                 <TableCell>{r?.output_limit == null ? '—' : (r.output_limit / 10).toFixed(1) + '%'}</TableCell>
                 <TableCell>
@@ -193,7 +201,7 @@ export function JointTable({ session, selected, onSelect, edit = true, applied }
                     <TableCell>
                       <Choice
                         compact
-                        disabled={disabled}
+                        disabled={rowDisabled}
                         label={labels[i] + '方向'}
                         value={String(j.direction ?? 'unset')}
                         options={[
@@ -213,7 +221,7 @@ export function JointTable({ session, selected, onSelect, edit = true, applied }
                           step={1}
                           className="w-22"
                           density="compact"
-                          disabled={disabled}
+                          disabled={rowDisabled}
                           aria-label={labels[i] + (k ? '最大位置' : '最小位置')}
                           value={j[key] ?? ''}
                           onChange={(e) =>
@@ -243,7 +251,7 @@ export function JointTable({ session, selected, onSelect, edit = true, applied }
             应用方向与限位
           </Button>
           <small className="text-muted-foreground">
-            卸力后可编辑，采集并保存标准姿态时写入设备。
+            单颗卸力后可编辑；全部关节卸力后应用，采集并保存标准姿态时写入设备。
           </small>
         </div>
       )}
@@ -289,7 +297,7 @@ export function JointZeroControl({ session, index, onIndex }: JointEditorProps) 
         max={POSITION_MAX_TICKS}
         value={zero ?? j.zero_ticks ?? ''}
         onChange={(e) => setZero(e.target.value)}
-        hint="先保存姿态标定并卸力。输入当前坐标中希望作为 0° 的读数，保存后该位置归中为 2048。"
+        hint="先保存姿态标定并将全部关节卸力。输入当前坐标中希望作为 0° 的读数，保存后该位置归中为 2048。"
       />
       <Button
         variant="outline"
@@ -310,13 +318,15 @@ export function JointZeroControl({ session, index, onIndex }: JointEditorProps) 
 }
 
 export function JointEditor({ session, index, onIndex }: JointEditorProps) {
-  const { state, busy, run } = session
+  const { state, busy, run, fresh } = session
   const j = state!.settings[index]
   const reading = state!.readings.find((v) => v.id === j.id)
   const [ticks, setTicks] = useState(String(reading?.ticks ?? j.zero_ticks ?? ''))
   const [p, setP] = useState(String(reading?.p ?? ''))
   const { act } = useFeedback()
   const disabled = busy || !state!.active
+  const motionProblem = jointMotionProblem(state!, fresh, j.id)
+  const positionDisabled = disabled || !!motionProblem
   const min = j.min_ticks ?? POSITION_MIN_TICKS,
     max = j.max_ticks ?? POSITION_MAX_TICKS
   const validTicks =
@@ -325,11 +335,13 @@ export function JointEditor({ session, index, onIndex }: JointEditorProps) {
     <Panel title="单关节控制" description="调整输入值后，点击对应按钮才会发送请求。">
       <FieldGroup>
         <JointZeroControl session={session} index={index} onIndex={onIndex} />
+        <JointModeControl session={session} id={j.id} label={labels[index]} />
         <TextField
           label="目标编码器位置"
           type="number"
           min={min}
           max={max}
+          disabled={positionDisabled}
           value={ticks}
           onChange={(e) => setTicks(e.target.value)}
         />
@@ -338,12 +350,13 @@ export function JointEditor({ session, index, onIndex }: JointEditorProps) {
             aria-label="目标编码器位置"
             min={min}
             max={max}
+            disabled={positionDisabled}
             value={[validTicks ? Number(ticks) : min]}
             onValueChange={(v) => setTicks(String(v[0]))}
           />
         )}
         <Button
-          disabled={disabled || j.min_ticks == null || j.max_ticks == null || !validTicks}
+          disabled={positionDisabled || j.min_ticks == null || j.max_ticks == null || !validTicks}
           onClick={() =>
             act(
               () => run('position', { id: j.id, ticks: Number(ticks) }),
@@ -353,6 +366,7 @@ export function JointEditor({ session, index, onIndex }: JointEditorProps) {
         >
           移动到目标
         </Button>
+        {motionProblem && <small className="text-xs text-muted-foreground">{motionProblem}</small>}
         <TextField
           label="关节 P"
           type="number"
@@ -378,7 +392,7 @@ export function JointEditor({ session, index, onIndex }: JointEditorProps) {
           <Button
             variant="outline"
             disabled={disabled}
-            onClick={() => act(() => run('torque', { id: j.id, on: false }))}
+            onClick={() => act(() => run('joint_mode', { id: j.id, mode: 'off' }))}
           >
             单颗卸力
           </Button>
@@ -428,7 +442,7 @@ export function CalibrationPose({ session, saved }: SessionProps & { saved?: () 
             </Button>}
             <Button
               variant="outline"
-              disabled={!state?.active || busy || state.mode === "off" || state.settings.some((j) => j.zero_ticks == null)}
+              disabled={!state?.active || busy || state.joint_states.some(joint => joint.mode === 'off' || joint.mode === 'moving') || state.settings.some((j) => j.zero_ticks == null)}
               onClick={async () => {
                 if (
                   await confirm(

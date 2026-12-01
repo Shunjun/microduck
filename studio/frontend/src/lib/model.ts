@@ -37,7 +37,14 @@ export interface Reading {
   error: string | null
 }
 
+export interface JointState {
+  id: number
+  mode: 'off' | 'hold' | 'follow' | 'moving'
+  target_ticks: number | null
+}
+
 export interface DebugState {
+  joint_states: JointState[]
   calibration_checkpoint: boolean
   reference_prepared: boolean
   imu_calibration: { upright: boolean; forward: boolean; left: boolean; complete: boolean }

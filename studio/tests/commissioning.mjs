@@ -59,7 +59,7 @@ async function start(extra = []) {
     catch { connection.destroy(); return false; }
   }, 'fake IPC socket never appeared');
   socket.on('data', data);
-  await call('hello', { api_version: 87, client: 'studio-commissioning-test' });
+  await call('hello', { api_version: 88, client: 'studio-commissioning-test' });
 }
 function ctl(args) {
   const r = spawnSync(fileURLToPath(new URL('../../target/debug/robotctl', import.meta.url)), ['--robot-socket', socketPath, ...args], { encoding:'utf8', timeout:15000 });
@@ -111,6 +111,41 @@ try {
   await call('robot.setHardware', { servo_driver: 'feetech1910', port: '/dev/ttyS2' });
   await until(async () => (await call('robot.hardware')).effective_port === '/dev/ttyS2', 'port did not return');
   await until(async () => { try { await debug('enter'); return true; } catch { return false; } }, 'debug unavailable after draft cancellation');
+  repeated = await debug('reference_prepare');
+  // Staging must not unload or change the live coordinate system; explicit preview has its own goal.
+  await pause(2200);
+  await debug('reference_capture');
+  await debug('mode', {mode:'follow',p:6});
+  const supported = await debug('scan');
+  const reference21 = supported.reference_ticks[1];
+  const staged = await debug('joint_calibration', {id:21,direction:1,min_ticks:reference21-200,max_ticks:reference21+200,mirror:true});
+  assert.equal(staged.mode,'follow');
+  assert.deepEqual(staged.settings.map(j=>j.offset_ticks),supported.settings.map(j=>j.offset_ticks));
+  const afterStage = await debug('scan');
+  assert.ok(afterStage.readings.every(r=>r.torque===true));
+  assert.deepEqual(afterStage.readings.map(r=>r.ticks),supported.readings.map(r=>r.ticks));
+  const reference20=supported.reference_ticks[0];
+  await debug('joint_calibration',{id:20,direction:1,min_ticks:reference20-200,max_ticks:reference20+200,mirror:false});
+  await debug('gain',{id:20,p:33});
+  const held20=await debug('joint_mode',{id:20,mode:'hold'});
+  assert.equal(held20.readings.find(r=>r.id===20).p,33,'individual mode preserves a just-updated gain');
+  await debug('move_to_limit',{id:21,ticks:reference21+120,min_ticks:reference21-200,max_ticks:reference21+200});
+  const concurrent=await debug('move_to_limit',{id:20,ticks:reference20+96,min_ticks:reference20-200,max_ticks:reference20+200});
+  assert.equal(concurrent.joint_states.find(j=>j.id===20).mode,'moving');
+  assert.equal(concurrent.joint_states.find(j=>j.id===21).mode,'moving');
+  assert.equal(concurrent.joint_states.find(j=>j.id===22).mode,'follow');
+  const partlyOff=await debug('joint_mode',{id:22,mode:'off'});
+  assert.equal(partlyOff.joint_states.find(j=>j.id===22).mode,'off');
+  assert.equal(partlyOff.joint_states.find(j=>j.id===20).mode,'moving');
+  await until(async()=>!(await debug('status')).moving,'concurrent explicit previews never completed');
+  const afterMove = await debug('scan');
+  assert.equal(afterMove.readings.find(r=>r.id===21).ticks,reference21+120);
+  assert.equal(afterMove.readings.find(r=>r.id===20).ticks,reference20+96);
+  assert.deepEqual(afterMove.readings.filter(r=>![20,21].includes(r.id)).map(r=>r.ticks),supported.readings.filter(r=>![20,21].includes(r.id)).map(r=>r.ticks));
+  assert.equal(afterMove.joint_states.find(j=>j.id===20).mode,'hold');
+  assert.equal(afterMove.joint_states.find(j=>j.id===21).mode,'follow');
+  assert.equal(afterMove.mode,'follow');
+  await debug('mode',{mode:'off',p:6});
   repeated = await debug('reference_prepare');
   // Restore this simulator joint to its standard-pose coordinate for the capture fixture.
   await debug('simulate_position', { id: 13, ticks: scan.readings.find(r => r.id === 13).ticks });

@@ -244,3 +244,67 @@ test('an unfinished IMU retake is incomplete even when an older saved mount exis
   assert.equal(reusableImu(state), false)
   assert.equal(reusableImu({...state,imu_calibration:{upright:true,forward:true,left:true,complete:true}}), true)
 })
+
+test('limit preview targets each angle before sorting negative-direction bounds', async () => {
+  const { limitMoveRequest } = await import('../src/lib/commissioning.ts')
+  const { ticksForAngle } = await import('../src/lib/joint-limits.ts')
+  const state = { active:true, mode:'follow', moving:false, joint_states:[{id:20,mode:'follow',target_ticks:null}], readings:[{id:20,ticks:2048,error:null,torque:true}] }
+  for (const sign of [1,-1]) {
+    const targets = [-25,30].map(angle => ticksForAngle(angle,2048,0,sign))
+    const endpoints = [...targets].sort((a,b)=>a-b)
+    for (const [i,ticks] of targets.entries()) {
+      const result = limitMoveRequest({state,fresh:true,id:20,ticks,endpoints,reference:2048,validEndpoints:true})
+      assert.deepEqual(result, {id:20,ticks:targets[i],min_ticks:endpoints[0],max_ticks:endpoints[1]})
+    }
+    if (sign === -1) assert.equal(targets[0], endpoints[1])
+  }
+})
+
+test('limit preview rejects disabled motion, stale or unhealthy readings and invalid targets', async () => {
+  const { limitMoveRequest } = await import('../src/lib/commissioning.ts')
+  const state = { active:true, mode:'hold', moving:false, joint_states:[{id:20,mode:'follow',target_ticks:null}], readings:[{id:20,ticks:2048,error:null,torque:true}] }
+  const request = {state,fresh:true,id:20,ticks:2000,endpoints:[1800,2300],reference:2048,validEndpoints:true}
+  for (const patch of [
+    {state:{...state,active:false}}, {state:{...state,joint_states:[{id:20,mode:'off',target_ticks:null}]}}, {state:{...state,joint_states:[{id:20,mode:'unknown',target_ticks:null}]}},
+    {state:{...state,joint_states:[{id:20,mode:'moving',target_ticks:2200}]}}, {fresh:false}, {state:{...state,readings:[]}},
+    {state:{...state,readings:[{id:20,ticks:NaN,error:null}]}},
+    {state:{...state,readings:[{id:20,ticks:2048,error:'timeout'}]}},
+    {ticks:-1}, {ticks:4096}, {ticks:NaN}, {ticks:2000.5}, {ticks:2400},
+    {endpoints:[2300,1800]}, {endpoints:[1800,1900]}, {endpoints:[-1,4095]}, {endpoints:[0,4096]},
+    {state:{...state,readings:[{id:20,ticks:2048,error:null,torque:false}]}},
+    {state:{...state,readings:[{id:20,ticks:1700,error:null,torque:true}]}}, {validEndpoints:false},
+  ]) assert.throws(() => limitMoveRequest({...request,...patch}))
+  assert.equal(limitMoveRequest({...request,ticks:0,endpoints:[0,4095]}).ticks,0)
+  assert.equal(limitMoveRequest({...request,ticks:4095,endpoints:[0,4095]}).ticks,4095)
+})
+
+
+test('another moving joint and mixed batch context do not block the selected servo target', async () => {
+  const { limitMoveRequest } = await import('../src/lib/commissioning.ts')
+  const state = { active:true, mode:'off', moving:true,
+    joint_states:[{id:20,mode:'hold',target_ticks:null},{id:21,mode:'moving',target_ticks:2300}],
+    readings:[{id:20,ticks:2048,error:null,torque:true},{id:21,ticks:2100,error:null,torque:true}] }
+  const request = {state,fresh:true,id:20,ticks:2000,endpoints:[1800,2300],reference:2048,validEndpoints:true}
+  assert.equal(limitMoveRequest(request).id,20)
+  assert.equal(limitMoveRequest({...request,state:{...state,joint_states:[{id:20,mode:'follow',target_ticks:null},state.joint_states[1]]}}).id,20)
+  assert.throws(()=>limitMoveRequest({...request,id:21}), /移动完成/)
+  assert.throws(()=>limitMoveRequest({...request,id:22}), /保持或跟随/)
+})
+
+test('batch mode selection reflects uniform actual joint modes and clears for mixed or moving', async () => {
+  const { uniformJointMode } = await import('../src/lib/commissioning.ts')
+  const states = mode => Array.from({length:15},(_,i)=>({id:i+1,mode,target_ticks:null}))
+  for (const mode of ['off','hold','follow']) assert.equal(uniformJointMode(states(mode)),mode)
+  assert.equal(uniformJointMode([{...states('follow')[0],mode:'hold'},...states('follow').slice(1)]),'')
+  assert.equal(uniformJointMode(states('moving')),'')
+  assert.equal(uniformJointMode([]),'')
+  assert.equal(uniformJointMode(undefined),'')
+})
+
+test('batch P apply sends gain only and never changes or cancels individual modes', async () => {
+  const { applyDebugGain } = await import('../src/lib/commissioning.ts')
+  const calls = []
+  await applyDebugGain(async (op,fields)=>calls.push([op,fields]), '23')
+  assert.deepEqual(calls,[['gain',{id:null,p:23}]])
+  for (const value of ['', '-1', '255', '1.2']) await assert.rejects(applyDebugGain(async ()=>{},value))
+})

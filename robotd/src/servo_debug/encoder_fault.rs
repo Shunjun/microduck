@@ -105,7 +105,7 @@ mod tests {
         c.status.active = true;
         c.status.mode = Mode::Follow;
         c.may_hold = true;
-        c.target = Some([2048.; NUM_JOINTS]);
+        c.test_targets([2048.; NUM_JOINTS]);
         c.last_read = Some(Instant::now());
         c.encoder_fault.since = Some(Instant::now() - GRACE);
         c.encoder_fault.bad_reads = 1;
@@ -127,7 +127,7 @@ mod tests {
         assert!(receiver.try_recv().unwrap().is_err());
         assert_eq!(c.status.mode, Mode::Off);
         assert!(!c.may_hold());
-        assert!(c.target.is_none());
+        assert!(c.targets().is_none());
     }
     #[test]
     fn never_masks_other_statuses_transport_or_missing_feedback() {

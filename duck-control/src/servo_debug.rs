@@ -146,6 +146,12 @@ pub enum DeviceOp {
         id: u8,
         ticks: i32,
     },
+    /// Internal explicit commissioning move in the live 0..4095 frame.
+    /// The commissioning controller validates staged draft bounds before dispatch.
+    CommissioningPosition {
+        id: u8,
+        ticks: i32,
+    },
     Torque {
         id: Option<u8>,
         on: bool,
@@ -306,13 +312,19 @@ impl SimDevice {
                 }
                 self.joints = *joints;
             }
-            DeviceOp::Position { id, ticks } | DeviceOp::FollowPosition { id, ticks } => {
+            DeviceOp::Position { id, ticks }
+            | DeviceOp::FollowPosition { id, ticks }
+            | DeviceOp::CommissioningPosition { id, ticks } => {
                 let i = self
                     .joints
                     .iter()
                     .position(|j| j.id == *id)
                     .ok_or_else(|| error("unknown joint"))?;
-                if matches!(op, DeviceOp::FollowPosition { .. }) {
+                if matches!(op, DeviceOp::CommissioningPosition { .. }) {
+                    if !(0..=4095).contains(ticks) {
+                        return Err(error("commissioning position outside live frame 0..4095"));
+                    }
+                } else if matches!(op, DeviceOp::FollowPosition { .. }) {
                     if !valid_position(*ticks) {
                         return Err(error("position outside signed register range"));
                     }
@@ -352,6 +364,40 @@ impl SimDevice {
             DeviceOp::Read => {}
         }
         Ok(self.readings.clone())
+    }
+}
+
+#[cfg(test)]
+mod commissioning_position_tests {
+    use super::*;
+
+    #[test]
+    fn commissioning_position_moves_in_live_frame_preserving_offset_and_torque() {
+        let mut device = SimDevice::default();
+        let id = device.joints[0].id;
+        device.joints[0].max_ticks = Some(3000);
+        device.readings[0].offset_ticks = Some(123);
+        for ticks in [0, 3500, 4095] {
+            device
+                .execute(&DeviceOp::CommissioningPosition { id, ticks })
+                .unwrap();
+            assert_eq!(device.readings[0].ticks, Some(ticks));
+            assert_eq!(device.readings[0].offset_ticks, Some(123));
+            assert_eq!(device.readings[0].torque, Some(false));
+        }
+        assert!(
+            device
+                .execute(&DeviceOp::Position { id, ticks: 3500 })
+                .is_err()
+        );
+        for ticks in [-1, 4096, i32::MIN, i32::MAX] {
+            assert!(
+                device
+                    .execute(&DeviceOp::CommissioningPosition { id, ticks })
+                    .is_err()
+            );
+            assert_eq!(device.readings[0].ticks, Some(4095));
+        }
     }
 }
 

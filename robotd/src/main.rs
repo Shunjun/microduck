@@ -12527,10 +12527,10 @@ mod hardware_config_tests {
 
     #[tokio::test(start_paused = true)]
     async fn commissioning_reaches_debug_without_a_normal_startup_read() {
+        let dir = tempfile::tempdir().unwrap();
         let params = Params::default();
-        let mut state = RobotState::new(&params, Path::new("/test/robotd.toml"), false, false);
-        state.servo_debug =
-            servo_debug::Hub::new(PathBuf::from("/test/calibration.json"), true, true);
+        let mut state = RobotState::new(&params, &dir.path().join("robotd.toml"), false, false);
+        state.servo_debug = servo_debug::Hub::new(dir.path().join("calibration.json"), true, true);
         let state = Arc::new(state);
         let mut safety = Safety::new(
             duck_control::io::FakeIo::new().failing_reads(u32::MAX),

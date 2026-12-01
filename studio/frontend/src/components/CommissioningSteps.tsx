@@ -8,8 +8,9 @@ import { angleForTicks, ticksForAngle, presetAngles, captureLimit } from '@/lib/
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 import { Choice, Panel, Problem, useFeedback } from './StudioUI'
 import { PoseView } from './PoseView'
+import { JointModeControl } from './JointModeControl'
 import { labels, jointDisplayOrder, nextGuidedJoint } from '@/lib/motion'
-import { demoDegrees, demoPose, configuredDirection, directionDemoSign, beginDirectionCalibration, confirmDirectionCalibration, referenceOffsetDegrees, validGuidedEndpoints, type DirectionCalibration } from '@/lib/commissioning'
+import { demoDegrees, demoPose, configuredDirection, directionDemoSign, beginDirectionCalibration, confirmDirectionCalibration, referenceOffsetDegrees, validGuidedEndpoints, limitMoveRequest, type DirectionCalibration } from '@/lib/commissioning'
 import { POSITION_MIN_TICKS, POSITION_MAX_TICKS } from '@/lib/calibration'
 import type { DebugSession } from '@/lib/session'
 
@@ -120,13 +121,19 @@ export function JointGuide({ session, driver = 'feetech1910' }: StepProps) {
   const reference = state.reference_ticks?.[index] ?? Math.round(2048 + state.reference[index] * 4096 / (2 * Math.PI))
   const sign = configuredDirection(points.direction ?? joint.direction)
   const offset = reading?.ticks == null ? null : angleForTicks(reading.ticks, reference, referenceDegrees, sign)
-  const disabled = busy || !state.active || !fresh || reading?.ticks == null || !!reading.error
+  const jointState = state.joint_states.find(item => item.id === joint.id)
+  const disabled = busy || jointState?.mode === 'moving' || !state.active || !fresh || reading?.ticks == null || !!reading.error
   const update = (point: Partial<Measurements>) => setMeasurements(old => ({ ...old, [joint.id]: { ...old[joint.id], ...point } }))
   const savedLimits: [number, number] | null = state.joint_calibrated[index] && joint.min_ticks != null && joint.max_ticks != null
     ? [angleForTicks(joint.min_ticks, reference, referenceDegrees, sign), angleForTicks(joint.max_ticks, reference, referenceDegrees, sign)].sort((a, b) => a - b) as [number, number] : null
   const limits = points.limits ?? (points.direction == null ? savedLimits : null) ?? presetAngles(index)
   const endpoints = limits.map(angle => ticksForAngle(angle, reference, referenceDegrees, sign)).sort((a, b) => a - b)
   const validEndpoints = limits.every(Number.isFinite) && limits[0] < limits[1] && validGuidedEndpoints(endpoints[0], endpoints[1], reference)
+  const moveTargets = limits.map(angle => {
+    try {
+      return limitMoveRequest({ state, fresh, id: joint.id, ticks: ticksForAngle(angle, reference, referenceDegrees, sign), endpoints, reference, validEndpoints })
+    } catch { return null }
+  })
   return <div className="grid gap-4 lg:grid-cols-[1.15fr_1fr]">
     <div className="flex min-h-[420px] flex-col gap-2">
       <PoseView angles={demoPose(state.reference, index, fraction)} selectedJoint={index} focusSelected
@@ -142,6 +149,7 @@ export function JointGuide({ session, driver = 'feetech1910' }: StepProps) {
           <p className="text-sm">当前位置 <span className="font-mono tabular-nums">{reading?.ticks ?? '—'}</span></p>
           <small className="block text-xs text-muted-foreground">{offset == null ? '方向待确认；请先观察模型正、反向演示' : `${offset >= 0 ? '+' : ''}${offset.toFixed(2)}° · 模型关节坐标`}</small>
         </div>
+        <JointModeControl session={session} id={joint.id} label={labels[index]} />
         <SimulatedJoint key={joint.id} session={session} id={joint.id} reference={reference} />
         <FieldSet className="gap-2 rounded-xl border p-3">
           <FieldLegend variant="label">舵机方向</FieldLegend>
@@ -180,18 +188,28 @@ export function JointGuide({ session, driver = 'feetech1910' }: StepProps) {
         <FieldSet className="rounded-xl border p-4">
           <FieldLegend variant="label">安全限位</FieldLegend>
           <p className="text-sm text-muted-foreground">已预填仿真角度。摆到安全端点后记录，程序会相对标准姿态自动识别负向或正向限位。</p>
-          <div className="grid grid-cols-2 gap-3">
+          <div className="flex flex-col gap-3">
             {limits.map((angle, i) => <Field key={i}>
               <FieldLabel htmlFor={`limit-${i}`}>{i === 0 ? '负向限位' : '正向限位'}（°）</FieldLabel>
+              <div className="flex items-center gap-2">
               <Input id={`limit-${i}`} type="number" step="0.1" density="compact" value={Number.isFinite(angle) ? Number(angle.toFixed(2)) : ''}
                 disabled={disabled} onChange={event => {
                   const next: [number, number] = [...limits]
                   next[i] = event.target.value === '' ? NaN : Number(event.target.value)
                   update({ limits: next })
                 }} />
+              <Button size="sm" variant="outline" disabled={busy || !moveTargets[i]}
+                aria-label={`移动到${i === 0 ? '负向' : '正向'}限位位置`}
+                onClick={() => {
+                  setSampling(null)
+                  void act(() => run('move_to_limit', limitMoveRequest({ state, fresh, id: joint.id,
+                    ticks: ticksForAngle(angle, reference, referenceDegrees, sign), endpoints, reference, validEndpoints })), '移动请求已接受，请观察关节回读')
+                }}>移动到此位置</Button>
+              </div>
               <small className="text-xs text-muted-foreground">{Number.isFinite(angle) ? `${ticksForAngle(angle, reference, referenceDegrees, sign)} 刻度` : '请输入角度'}</small>
             </Field>)}
           </div>
+          {jointState?.mode === 'off' && <small className="text-xs text-muted-foreground">启用固定保持或柔顺跟随后，可移动到输入的限位位置进行检查。</small>}
           <div className="flex flex-wrap gap-2">
             <Button size="sm" variant="outline" disabled={disabled} onClick={() => {
               if (offset == null) return

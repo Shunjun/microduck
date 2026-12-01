@@ -1,6 +1,20 @@
 //! Reference-first commissioning. All motion remains on the robotd control thread.
 use super::*;
 
+// All joints are unloaded during offset writes and the following full-bus read.
+// Allow small physical drift here; register readback and single-turn target checks remain strict.
+const TEMPORARY_MIDPOINT_TOLERANCE: i32 = 16;
+fn verify_temporary_midpoint(id: u8, ticks: i32) -> Result<(), String> {
+    if (i64::from(ticks) - i64::from(duck_control::feetech1910::offset::MIDPOINT)).abs()
+        > i64::from(TEMPORARY_MIDPOINT_TOLERANCE)
+    {
+        return Err(format!(
+            "servo {id}: temporary midpoint verification failed: expected 2048 ±{TEMPORARY_MIDPOINT_TOLERANCE}, got {ticks}; torque remains off"
+        ));
+    }
+    Ok(())
+}
+
 pub(super) struct JointEvidence {
     pub id: u8,
     pub direction: Option<i8>,
@@ -74,8 +88,7 @@ impl Controller {
             return Err("reference preparation is for commissioning only".into());
         }
         let mut document = self.document(path)?;
-        self.target = None;
-        self.status.moving = false;
+        self.stop_all();
         self.status.mode = Mode::Off;
         self.device(
             io,
@@ -158,12 +171,7 @@ impl Controller {
         let observed = self.positions()?;
         if has_offsets {
             for (i, &ticks) in observed.iter().enumerate() {
-                if (ticks - duck_control::feetech1910::offset::MIDPOINT).abs() > 8 {
-                    return Err(format!(
-                        "servo {}: temporary midpoint verification failed: expected 2048, got {ticks}; torque remains off",
-                        JOINT_IDS[i]
-                    ));
-                }
+                verify_temporary_midpoint(JOINT_IDS[i], ticks)?;
             }
         }
         tracing::info!(target: "servo_debug_diagnostic", ids = ?JOINT_IDS, positions = ?observed,
@@ -173,7 +181,7 @@ impl Controller {
     }
     fn stable_reference(&self) -> Result<[i32; NUM_JOINTS], String> {
         self.positions()?;
-        if self.status.moving
+        if self.any_moving()
             || self.samples.len() < 8
             || self.samples.front().unwrap().0.elapsed() < Duration::from_millis(750)
         {
@@ -257,13 +265,19 @@ impl Controller {
             .status
             .reference_ticks
             .ok_or("save the standard pose first")?;
-        let fixed_zero = io
-            .calibration_snapshot()
-            .is_ok_and(|s| s.driver == duck_control::servo_calibration::Driver::Xl330);
+        let fixed_zero = if transaction::pending(path) {
+            transaction::original(path)?.driver == duck_control::servo_calibration::Driver::Xl330
+        } else {
+            io.calibration_snapshot()
+                .is_ok_and(|s| s.driver == duck_control::servo_calibration::Driver::Xl330)
+        };
         let i = JOINT_IDS
             .iter()
             .position(|j| *j == id)
             .ok_or("unknown joint")?;
+        if self.joints[i].moving() || mirror && i < 5 && self.joints[i + 10].moving() {
+            return Err("wait for this joint and its mirrored peer to finish moving before staging calibration".into());
+        }
         let direction = resolve_direction(
             direction,
             direction_start_ticks,
@@ -332,12 +346,11 @@ impl Controller {
             done[peer] = true;
             mirrored[peer] = true;
         }
-        self.save_guided(path, io, joints, pose, done, mirrored)
+        self.save_guided(path, joints, pose, done, mirrored)
     }
-    fn save_guided<T: duck_control::RobotIo>(
+    fn save_guided(
         &mut self,
         path: &Path,
-        io: &mut duck_control::safety::Safety<T>,
         joints: [JointSetting; NUM_JOINTS],
         pose: [i32; NUM_JOINTS],
         done: [bool; NUM_JOINTS],
@@ -347,7 +360,20 @@ impl Controller {
         document["commissioning_reference_ticks"] = json!(pose);
         document["commissioning_joint_calibrated"] = json!(done);
         document["commissioning_mirrored"] = json!(mirrored);
-        self.persist_centered(path, io, joints, document, true)?;
+        // Validate final centering mathematically, but retain the current live frame and support.
+        let offsets = std::array::from_fn(|i| {
+            self.status
+                .readings
+                .iter()
+                .find(|r| r.id == JOINT_IDS[i])
+                .and_then(|r| r.offset_ticks)
+                .or(joints[i].offset_ticks)
+        });
+        hardware_zero::normalize(joints, offsets, Some(pose))?;
+        self.store_document(path, document, true)?;
+        self.status.settings = joints;
+        self.status.reference_ticks = Some(pose);
+        self.status.candidate = None;
         self.status.joint_calibrated = done;
         self.status.mirrored = mirrored;
         Ok(())
@@ -360,29 +386,19 @@ impl Controller {
         if limit > 1000 {
             return Err("follow output limit must be 0..1000".into());
         }
-        if limit == 0 && self.status.mode == Mode::Follow {
-            self.target = None;
-            self.status.moving = false;
-            self.device(
-                io,
-                DeviceOp::Torque {
-                    id: None,
-                    on: false,
-                },
-            )?;
-            self.status.mode = Mode::Off;
-        } else if self.status.mode == Mode::Follow {
-            for (i, &id) in JOINT_IDS.iter().enumerate() {
-                let original = self.output_limits[i]
-                    .ok_or_else(|| format!("servo {id}: original output limit unavailable"))?;
-                self.device(
-                    io,
-                    DeviceOp::OutputLimit {
-                        id,
-                        limit: self.follow_cap(i, limit)?.min(original),
-                    },
-                )?;
+        for (i, &id) in JOINT_IDS.iter().enumerate() {
+            if !self.joints[i].follows() {
+                continue;
             }
+            if limit == 0 {
+                self.set_joint_mode(io, id, Mode::Off, None)?;
+            } else {
+                let cap = self.follow_cap(i, limit)?;
+                self.device(io, DeviceOp::OutputLimit { id, limit: cap })?;
+            }
+        }
+        if self.all_off() {
+            self.status.mode = Mode::Off;
         }
         self.status.follow_output_limit = limit;
         Ok(())
@@ -403,6 +419,21 @@ mod tests {
         let mut io = Safety::new(FakeIo::new(), SafetyConfig::default());
         c.execute(&hub.path, &mut io, Request::Enter).unwrap();
         (dir, hub, c, io)
+    }
+    #[test]
+    fn unloaded_midpoint_readback_tolerates_small_motion_but_rejects_large_coordinate_errors() {
+        for ticks in [2032, 2039, 2048, 2057, 2064] {
+            assert!(
+                verify_temporary_midpoint(22, ticks).is_ok(),
+                "ticks={ticks}"
+            );
+        }
+        for ticks in [2031, 2065, -1, 4096, i32::MIN, i32::MAX] {
+            assert!(
+                verify_temporary_midpoint(22, ticks).is_err(),
+                "ticks={ticks}"
+            );
+        }
     }
     #[test]
     fn preparation_resets_all_joints_and_existing_evidence_without_touching_disk() {
@@ -589,8 +620,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.status.settings[0].direction, Some(1));
-        assert_eq!(c.status.settings[0].min_ticks, Some(2048));
-        assert_eq!(c.status.settings[10].min_ticks, Some(2024));
+        assert_eq!(c.status.settings[0].min_ticks, Some(0));
+        let (committed, _) = c.commit_document(&h.path).unwrap();
+        assert_eq!(committed[0].min_ticks, Some(2048));
+        assert_eq!(committed[10].min_ticks, Some(2024));
         assert!(c.status.joint_calibrated[0] && c.status.joint_calibrated[10]);
     }
     #[test]
@@ -643,7 +676,7 @@ mod tests {
                 .push_back((Instant::now() - Duration::from_millis(1500 - n * 100), pose));
         }
         c.device(&mut io, DeviceOp::Read).unwrap();
-        let previous_target = c.target;
+        let previous_target = c.targets();
         let previous_caps: Vec<_> = c.status.readings.iter().map(|r| r.output_limit).collect();
         c.execute(&h.path, &mut io, Request::ReferenceCapture)
             .unwrap();
@@ -652,7 +685,7 @@ mod tests {
             Mode::Follow,
             "saving the reference must not drop support"
         );
-        assert_eq!(c.target, previous_target);
+        assert_eq!(c.targets(), previous_target);
         c.device(&mut io, DeviceOp::Read).unwrap();
         assert!(c.status.readings.iter().all(|r| r.torque == Some(true)));
         assert_eq!(
@@ -697,11 +730,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.status.settings[0].direction, Some(1));
-        let right = c.status.settings[10];
+        assert_eq!(c.status.settings[10].min_ticks, Some(700));
+        assert_eq!(c.status.reference_ticks.unwrap()[10], 1000);
+        let (committed, document) = c.commit_document(&h.path).unwrap();
+        let right = committed[10];
         assert_eq!(right.min_ticks, Some(1748));
         assert_eq!(right.max_ticks, Some(2248));
         assert_eq!(right.zero_ticks, Some(2048));
-        assert_eq!(c.status.reference_ticks.unwrap()[10], 2048);
+        assert_eq!(document["commissioning_reference_ticks"][10], 2048);
         assert!(c.status.mirrored[10]);
         assert!(c.status.joint_calibrated[0] && c.status.joint_calibrated[10]);
     }
@@ -724,7 +760,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(c.status.settings[2].zero_ticks, Some(2048));
+        let (committed, _) = c.commit_document(&h.path).unwrap();
+        assert_eq!(committed[2].zero_ticks, Some(2048));
         assert!(c.status.settings[2].zero_ticks.unwrap() > c.status.settings[2].max_ticks.unwrap());
         assert!(reference_target(c.status.settings[2], DEFAULT_POSITION[2]).is_ok());
         assert!(c.status.settings[2].checked_target(2200).is_err());

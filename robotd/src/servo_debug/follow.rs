@@ -25,7 +25,7 @@ enum Action {
     Rehold,
 }
 impl Follow {
-    fn new(target: i32) -> Self {
+    pub(super) fn new(target: i32) -> Self {
         Self {
             target,
             pushes: 0,
@@ -35,8 +35,17 @@ impl Follow {
             high: target,
         }
     }
-    fn soft(&self) -> bool {
+    pub(super) fn soft(&self) -> bool {
         self.quiet_since.is_some()
+    }
+    pub(super) fn target(&self) -> i32 {
+        self.target
+    }
+    #[cfg(test)]
+    pub(super) fn soft_at(target: i32) -> Self {
+        let mut state = Self::new(target);
+        state.quiet_since = Some(Instant::now());
+        state
     }
     pub(super) fn interrupt(&mut self) {
         self.last = None;
@@ -67,6 +76,7 @@ impl Follow {
                 self.quiet_since = None;
                 return Action::Rehold;
             }
+            self.target = ticks;
             Action::Track
         } else {
             self.pushes =
@@ -80,6 +90,7 @@ impl Follow {
                 self.quiet_since = Some(now);
                 self.low = ticks;
                 self.high = ticks;
+                self.target = ticks;
                 Action::Soften
             } else {
                 Action::Hold
@@ -89,15 +100,11 @@ impl Follow {
 }
 
 impl Controller {
-    pub(super) fn reset_follow(&mut self) {
-        self.encoder_fault = encoder_fault::Guard::default();
-        self.follow = [None; NUM_JOINTS];
-        self.status.follow_soft = [false; NUM_JOINTS];
-    }
     pub(super) fn follow_cap(&self, i: usize, requested: u16) -> Result<u16, String> {
-        let cap = self.output_limits[i]
+        let cap = self.joints[i]
+            .original_output_limit
             .ok_or_else(|| format!("servo {}: original output limit unavailable", JOINT_IDS[i]))?;
-        Ok(cap.min(requested).min(if self.status.follow_soft[i] {
+        Ok(cap.min(requested).min(if self.joints[i].soft() {
             SOFT_LIMIT
         } else {
             1000
@@ -109,10 +116,14 @@ impl Controller {
         measured: &[i32; NUM_JOINTS],
         now: Instant,
     ) -> Result<(), String> {
-        // Prevalidate the entire sample before sending any joint command.
         let mut loads = [0.; NUM_JOINTS];
         let mut powered = [false; NUM_JOINTS];
+        // Only Follow instances consume load evidence. Other active modes own
+        // their own goals and are never rewritten by this state machine.
         for (i, &id) in JOINT_IDS.iter().enumerate() {
+            if !matches!(self.joints[i].control, JointControl::Follow(_)) {
+                continue;
+            }
             let reading = self
                 .status
                 .readings
@@ -131,16 +142,16 @@ impl Controller {
                     .map_err(|e| e.to_string())?;
             }
         }
-        let mut targets = self.target.ok_or("follow target unavailable")?;
         for (i, &id) in JOINT_IDS.iter().enumerate() {
+            let JointControl::Follow(mut state) = self.joints[i].control else {
+                continue;
+            };
             if !powered[i] {
-                self.follow[i] = None;
-                self.status.follow_soft[i] = false;
-                continue; // Never re-enable an explicitly unloaded joint.
+                self.joints[i].control = JointControl::Off;
+                continue;
             }
-            let action = self.follow[i]
-                .get_or_insert_with(|| Follow::new(targets[i].round() as i32))
-                .step(measured[i], loads[i], now);
+            let action = state.step(measured[i], loads[i], now);
+            self.joints[i].control = JointControl::Follow(state);
             let position = if self.status.calibration_required {
                 DeviceOp::FollowPosition {
                     id,
@@ -152,78 +163,23 @@ impl Controller {
                     ticks: measured[i],
                 }
             };
-            if action != Action::Hold {
-                tracing::debug!(target: "servo_debug_diagnostic", id,
-                    reason = ?action, previous_target = targets[i], requested_ticks = measured[i],
-                    load_percent = loads[i], soft = self.status.follow_soft[i],
-                    "Follow selected new goal");
-            }
             match action {
                 Action::Hold => {}
                 Action::Soften => {
-                    self.status.follow_soft[i] = true;
                     let limit = self.follow_cap(i, self.status.follow_output_limit)?;
                     self.device(io, DeviceOp::OutputLimit { id, limit })?;
                     self.device(io, position)?;
-                    tracing::info!(target: "servo_debug_diagnostic", id, ticks = measured[i], load_percent = loads[i], limit, "Manual push: soft tracking");
                 }
-                Action::Track => {
-                    self.device(io, position)?;
-                }
+                Action::Track => self.device(io, position)?,
                 Action::Rehold => {
-                    // Set the fresh measured goal at the low cap BEFORE raising holding output.
+                    // Keep low output through the fresh goal write before restoring hold.
                     self.device(io, position)?;
-                    self.status.follow_soft[i] = false;
-                    let limit = self.follow_cap(i, self.status.follow_output_limit)?;
-                    self.device(io, DeviceOp::OutputLimit { id, limit })?;
-                    tracing::info!(target: "servo_debug_diagnostic", id, ticks = measured[i], limit, "Quiet joint: holding current position");
-                }
-            }
-            targets[i] = f64::from(if self.status.follow_soft[i] {
-                measured[i]
-            } else {
-                self.follow[i].as_ref().unwrap().target
-            });
-        }
-        self.target = Some(targets);
-        Ok(())
-    }
-    pub(super) fn leave_soft_for_motion<T: duck_control::RobotIo>(
-        &mut self,
-        io: &mut duck_control::safety::Safety<T>,
-    ) -> Result<(), String> {
-        if self.status.mode == Mode::Follow {
-            let measured = self.positions()?;
-            for (i, &id) in JOINT_IDS.iter().enumerate() {
-                if self.status.follow_soft[i] {
-                    // Explicit motions require calibrated limits, unlike first-pose following.
-                    self.status.settings[i]
-                        .checked_target(measured[i])
-                        .map_err(|e| e.to_string())?;
-                    if self
-                        .status
-                        .readings
-                        .iter()
-                        .find(|r| r.id == id)
-                        .and_then(|r| r.torque)
-                        != Some(true)
-                    {
-                        continue;
-                    }
-                    self.device(
-                        io,
-                        DeviceOp::Position {
-                            id,
-                            ticks: measured[i],
-                        },
-                    )?;
-                    self.status.follow_soft[i] = false;
                     let limit = self.follow_cap(i, self.status.follow_output_limit)?;
                     self.device(io, DeviceOp::OutputLimit { id, limit })?;
                 }
             }
         }
-        self.reset_follow();
+        self.sync_joint_status();
         Ok(())
     }
 }
@@ -359,6 +315,102 @@ mod tests {
         assert_eq!(c.status.reference_ticks, Some(pose));
     }
 
+    #[test]
+    fn staging_joint_direction_and_limits_preserves_support_and_live_coordinates() {
+        let (_dir, h, mut c, mut io, log) = prepare();
+        let pose = c.positions().unwrap();
+        c.status.reference_ticks = Some(pose);
+        let target = c.targets();
+        let offsets = c.status.settings.map(|j| j.offset_ticks);
+        let id = JOINT_IDS[1];
+        c.execute(
+            &h.path,
+            &mut io,
+            Request::JointCalibration {
+                id,
+                direction: Some(1),
+                direction_start_ticks: None,
+                positive_ticks: None,
+                negative_ticks: None,
+                min_ticks: pose[1] - 200,
+                max_ticks: pose[1] + 200,
+                mirror: true,
+            },
+        )
+        .unwrap();
+        assert!(
+            log.borrow().is_empty(),
+            "staging must not issue servo operations: {:?}",
+            log.borrow()
+        );
+        assert_eq!(c.status.mode, Mode::Follow);
+        assert_eq!(c.targets(), target);
+        assert_eq!(c.status.settings.map(|j| j.offset_ticks), offsets);
+        assert_eq!(c.status.reference_ticks, Some(pose));
+        assert_eq!(
+            c.status.settings[1].zero_ticks,
+            Some(zero_for_pose(pose[1], 1, DEFAULT_POSITION[1]).unwrap())
+        );
+        assert!(c.status.joint_calibrated[1] && c.status.joint_calibrated[11]);
+    }
+
+    #[test]
+    fn staging_narrow_limits_does_not_drop_an_existing_hold_outside_the_new_interval() {
+        let (_dir, h, mut c, mut io, log) = prepare();
+        let reference = c.positions().unwrap();
+        c.status.settings = duck_control::servo_debug::SimDevice::default().joints;
+        c.device(
+            &mut io,
+            DeviceOp::Configure {
+                joints: c.status.settings,
+            },
+        )
+        .unwrap();
+        c.device(
+            &mut io,
+            DeviceOp::Position {
+                id: 20,
+                ticks: 2300,
+            },
+        )
+        .unwrap();
+        c.device(&mut io, DeviceOp::Read).unwrap();
+        c.execute(
+            &h.path,
+            &mut io,
+            Request::Mode {
+                mode: Mode::Hold,
+                p: 6,
+            },
+        )
+        .unwrap();
+        c.status.reference_ticks = Some(reference);
+        c.execute(
+            &h.path,
+            &mut io,
+            Request::JointCalibration {
+                id: 20,
+                direction: Some(1),
+                direction_start_ticks: None,
+                positive_ticks: None,
+                negative_ticks: None,
+                min_ticks: 1900,
+                max_ticks: 2200,
+                mirror: false,
+            },
+        )
+        .unwrap();
+        log.borrow_mut().clear();
+        poll(&mut c, &h, &mut io);
+        assert_eq!(c.status.mode, Mode::Hold);
+        assert!(c.status.readings.iter().all(|r| r.torque == Some(true)));
+        assert!(
+            !log.borrow()
+                .iter()
+                .any(|op| matches!(op, DeviceOp::Torque { on: false, .. }))
+        );
+    }
+
     fn push(c: &mut Controller, io: &mut Safety<Trace>, at: Instant) -> [i32; NUM_JOINTS] {
         let mut pose = c.positions().unwrap();
         pose[0] += 24;
@@ -386,11 +438,11 @@ mod tests {
     fn encoder_grace_retains_output_and_target_then_recovers_without_writes() {
         let fault = Rc::new(RefCell::new(None));
         let (_d, h, mut c, mut io, log) = prepare_with_read_fault(None, fault.clone());
-        let target = c.target;
+        let target = c.targets();
         *fault.borrow_mut() = Some("hardware status 2".into());
         poll(&mut c, &h, &mut io);
         assert_eq!(c.status.mode, Mode::Follow);
-        assert_eq!(c.target, target);
+        assert_eq!(c.targets(), target);
         assert!(c.may_hold());
         assert!(log.borrow().iter().all(|op| matches!(op, DeviceOp::Read)));
         assert_eq!(c.status.error.as_deref(), Some(encoder_fault::WARNING));
@@ -418,7 +470,7 @@ mod tests {
                 poll(&mut c, &h, &mut io);
             }
             assert_eq!(c.status.mode, Mode::Off);
-            assert!(c.target.is_none());
+            assert!(c.targets().is_none());
             assert!(log.borrow().iter().any(|op| matches!(
                 op,
                 DeviceOp::Torque {
@@ -467,13 +519,16 @@ mod tests {
             let target = c.positions().unwrap()[0];
             let mut state = Follow::new(target);
             state.step(target + 16, 8., at);
-            c.follow[0] = Some(state);
+            c.joints[0].control = JointControl::Follow(state);
             *fault.borrow_mut() = Some("hardware status 2".into());
             let mut reply = queue(&h, request);
             c.tick(&h, &mut io, true);
             assert!(reply.try_recv().unwrap().is_ok());
             assert!(c.encoder_fault.pending());
-            assert!(c.follow[0].unwrap().last.is_none());
+            assert!(matches!(
+                c.joints[0].control,
+                JointControl::Follow(Follow { last: None, .. })
+            ));
             assert_eq!(c.status.mode, Mode::Follow);
             assert!(log.borrow().iter().all(|op| matches!(op, DeviceOp::Read)));
             // Another queued scan cannot refresh last_read and suppress counting.
@@ -492,7 +547,22 @@ mod tests {
             let fault = Rc::new(RefCell::new(None));
             let (_d, h, mut c, mut io, _) = prepare_with_read_fault(None, fault.clone());
             c.status.mode = if moving { Mode::Follow } else { Mode::Hold };
-            c.status.moving = moving;
+            if moving {
+                c.status.reference_ticks = Some(c.positions().unwrap());
+                c.begin_command(
+                    &mut io,
+                    JOINT_IDS[0],
+                    c.positions().unwrap()[0] + 20,
+                    Some([0, 4095]),
+                )
+                .unwrap();
+            } else {
+                let positions = c.positions().unwrap();
+                for (joint, target) in c.joints.iter_mut().zip(positions) {
+                    joint.control = JointControl::Hold { target };
+                }
+            }
+            c.sync_joint_status();
             *fault.borrow_mut() = Some("hardware status 2".into());
             poll(&mut c, &h, &mut io);
             assert_eq!(c.status.mode, Mode::Off);
@@ -627,7 +697,7 @@ mod tests {
             log.borrow()[1],
             DeviceOp::OutputLimit { id: 20, limit: 250 }
         ));
-        assert_eq!(c.target.unwrap()[0], f64::from(pose[0]));
+        assert_eq!(c.targets().unwrap()[0], f64::from(pose[0]));
         assert!(!c.status.follow_soft[0]);
     }
 
@@ -674,8 +744,12 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(c.follow.iter().all(Option::is_none));
-        assert!(c.output_limits.iter().all(Option::is_none));
+        assert!(
+            c.joints
+                .iter()
+                .all(|j| !matches!(j.control, JointControl::Follow(_)))
+        );
+        assert!(c.joints.iter().all(|j| j.original_output_limit.is_none()));
     }
 
     #[test]
@@ -693,7 +767,11 @@ mod tests {
         c.motion_failed(&mut io, error);
         assert_eq!(c.status.mode, Mode::Off);
         assert!(c.status.follow_soft.iter().all(|soft| !soft));
-        assert!(c.follow.iter().all(Option::is_none));
+        assert!(
+            c.joints
+                .iter()
+                .all(|j| !matches!(j.control, JointControl::Follow(_)))
+        );
         c.device(&mut io, DeviceOp::Read).unwrap();
         assert!(
             c.status
@@ -732,6 +810,7 @@ mod tests {
                 }
             };
             c.execute(&h.path, &mut io, command).unwrap();
+            c.command_tick(&mut io, &pose).unwrap();
             assert!(
                 matches!(log.borrow()[0], DeviceOp::Position { id: 20, ticks } if ticks == pose[0])
             );
@@ -739,16 +818,21 @@ mod tests {
                 log.borrow()[1],
                 DeviceOp::OutputLimit { id: 20, limit: 250 }
             ));
-            assert!(c.follow.iter().all(Option::is_none));
             assert!(c.status.follow_soft.iter().all(|soft| !soft));
             assert!(c.status.moving);
             if home {
+                assert!(matches!(c.joints[0].control, JointControl::Moving { .. }));
+                assert!(matches!(c.joints[1].control, JointControl::Off));
+                assert!(c.any_moving());
                 assert_eq!(
-                    c.target.unwrap()[0],
-                    reference_target(joints[0], DEFAULT_POSITION[0]).unwrap()
+                    c.targets().unwrap()[0],
+                    reference_target(joints[0], DEFAULT_POSITION[0])
+                        .unwrap()
+                        .round()
                 );
             } else {
-                assert_eq!(c.target.unwrap()[0], f64::from(pose[0] + 30));
+                assert_eq!(c.joints[0].target().unwrap(), pose[0] + 30);
+                assert_eq!(c.targets().unwrap()[0], f64::from(pose[0] + 30));
             }
             assert!(log.borrow().iter().all(|op| !matches!(
                 op,
@@ -762,12 +846,12 @@ mod tests {
         for stage in ["cap", "goal"] {
             let (_d, h, mut c, mut io, log) = prepare_with_failure(Some(stage));
             let measured = c.positions().unwrap();
-            let mut targets = c.target.unwrap();
+            let mut targets = c.targets().unwrap();
             targets[0] -= 24.;
-            c.target = Some(targets);
+            c.test_targets(targets);
             let mut state = Follow::new(measured[0] - 24);
             state.step(measured[0], 10., Instant::now());
-            c.follow[0] = Some(state);
+            c.joints[0].control = JointControl::Follow(state);
             c.last_read = None;
             c.tick(&h, &mut io, true);
             assert_eq!(c.status.mode, Mode::Off, "{stage}");
@@ -778,8 +862,12 @@ mod tests {
                     .unwrap()
                     .contains("injected follow write failure")
             );
-            assert!(c.target.is_none());
-            assert!(c.follow.iter().all(Option::is_none));
+            assert!(c.targets().is_none());
+            assert!(
+                c.joints
+                    .iter()
+                    .all(|j| !matches!(j.control, JointControl::Follow(_)))
+            );
             assert!(c.status.follow_soft.iter().all(|soft| !soft));
             assert!(log.borrow().iter().any(|op| matches!(
                 op,

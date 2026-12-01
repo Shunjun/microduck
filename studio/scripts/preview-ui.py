@@ -35,7 +35,8 @@ class Device:
             active=False, simulated=True, calibration_required=True, calibration_error=None,
             calibration_checkpoint=False, reference_prepared=False,
             calibration_temporary=False, mode="off", p=20, follow_output_limit=40,
-            follow_soft=[False]*15, reference_ticks=None, joint_calibrated=[False]*15,
+            follow_soft=[False]*15, joint_states=[dict(id=id_, mode="off", target_ticks=None) for id_ in IDS],
+            reference_ticks=None, joint_calibrated=[False]*15,
             mirrored=[False]*15, names=NAMES, reference=HOME, settings=[dict(
                 id=id_, direction=None, min_ticks=None, max_ticks=None,
                 zero_ticks=2048, offset_ticks=0 if driver == "feetech1910" else None
@@ -78,7 +79,51 @@ class Device:
         elif op == "simulate_position":
             s["readings"][IDS.index(body["id"])]["ticks"] = body["ticks"]
         elif op == "mode":
-            s.update(mode=body["mode"], p=body.get("p", s["p"]))
+            mode = body["mode"]
+            if mode not in ("off", "hold", "follow"):
+                raise ValueError("无效的关节模式")
+            s.update(mode=mode, p=body.get("p", s["p"]))
+            for joint, reading in zip(s["joint_states"], s["readings"]):
+                joint.update(mode=mode, target_ticks=None)
+                reading["p"] = s["p"]
+        elif op == "gain":
+            if not s["active"]:
+                raise ValueError("请先开启调试模式")
+            p = body["p"]
+            if not isinstance(p, int) or isinstance(p, bool) or not 0 <= p <= 254:
+                raise ValueError("P 必须是 0～254 的整数")
+            id_ = body.get("id")
+            if id_ is None:
+                s["p"] = p
+            for reading in s["readings"]:
+                if id_ is None or reading["id"] == id_:
+                    reading["p"] = p
+        elif op == "joint_mode":
+            if not s["active"]:
+                raise ValueError("请先开启调试模式")
+            mode = body["mode"]
+            if mode not in ("off", "hold", "follow"):
+                raise ValueError("无效的关节模式")
+            i = IDS.index(body["id"])
+            s["joint_states"][i].update(mode=mode, target_ticks=None)
+            if "p" in body:
+                s["readings"][i]["p"] = body["p"]
+        elif op in ("move_to_limit", "position"):
+            i = IDS.index(body["id"])
+            joint, reading = s["joint_states"][i], s["readings"][i]
+            if not s["active"] or joint["mode"] not in ("hold", "follow"):
+                raise ValueError("当前关节未准备好移动")
+            ticks = body["ticks"]
+            settings = s["settings"][i]
+            lo = body.get("min_ticks") if op == "move_to_limit" else settings["min_ticks"]
+            hi = body.get("max_ticks") if op == "move_to_limit" else settings["max_ticks"]
+            if not all(isinstance(value, int) and not isinstance(value, bool) for value in (ticks, lo, hi)) or not 0 <= lo < hi <= 4095:
+                raise ValueError("移动限位必须在 0～4095 范围内")
+            if reading["error"] or not lo <= reading["ticks"] <= hi or not lo <= ticks <= hi:
+                raise ValueError("当前位置或目标位置不在限位区间内")
+            # Complete this fake target immediately; every other joint keeps its own state.
+            reading["ticks"] = ticks
+            joint.update(mode="hold", target_ticks=None)
         elif op == "joint_calibration":
             i = IDS.index(body["id"])
             direction = body.get("direction", 1)
@@ -123,9 +168,14 @@ class Device:
         elif op == "finish":
             s.update(active=False, mode="off", calibration_required=False,
                      calibration_temporary=False, saved="UI preview only")
+        if op in ("enter", "exit", "finish"):
+            for joint in s["joint_states"]:
+                joint.update(mode="off", target_ticks=None)
         s["sampled_ms"] = int(time.monotonic()*1000)
-        for r in s["readings"]:
-            r["torque"] = s["active"] and s["mode"] != "off"
+        s["moving"] = any(joint["mode"] == "moving" for joint in s["joint_states"])
+        for i, (joint, reading) in enumerate(zip(s["joint_states"], s["readings"])):
+            reading["torque"] = s["active"] and joint["mode"] != "off"
+            s["follow_soft"][i] = s["active"] and joint["mode"] == "follow"
         return s
 
 

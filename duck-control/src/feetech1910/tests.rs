@@ -587,3 +587,66 @@ fn debug_follow_rejects_multiturn_goals_before_any_bus_write() {
         assert!(bus.expected.is_empty());
     }
 }
+
+#[test]
+fn commissioning_position_uses_live_frame_without_torque_or_offset_writes() {
+    use crate::servo_debug::{DeviceOp, SimDevice};
+    for ticks in [0i32, 3500, 4095] {
+        let mut settings = SimDevice::default().joints;
+        settings[0].max_ticks = Some(3000);
+        let id = settings[0].id;
+        let mut mock = MockBus::default();
+        mock.push(Request::Read(id, 3, 2), Ok(vec![vec![10, 31]]));
+        mock.push(Request::Read(id, 33, 1), Ok(vec![vec![0]]));
+        mock.push(
+            Request::Write(vec![id], 42, vec![(ticks as u16).to_le_bytes().to_vec()]),
+            Ok(vec![]),
+        );
+        debug::exchange(
+            &mut mock,
+            &mut settings,
+            &DeviceOp::CommissioningPosition { id, ticks },
+        )
+        .unwrap();
+        assert!(mock.expected.is_empty());
+        assert_eq!(settings[0].max_ticks, Some(3000));
+        assert!(super::offset::can_move(&DeviceOp::CommissioningPosition {
+            id,
+            ticks
+        }));
+    }
+}
+
+#[test]
+fn commissioning_position_rejects_invalid_domain_identity_and_mode_without_writes() {
+    use crate::servo_debug::{DeviceOp, SimDevice};
+    let mut settings = SimDevice::default().joints;
+    let id = settings[0].id;
+    for ticks in [-1, 4096, i32::MIN, i32::MAX] {
+        let mut mock = MockBus::default();
+        assert!(
+            debug::exchange(
+                &mut mock,
+                &mut settings,
+                &DeviceOp::CommissioningPosition { id, ticks }
+            )
+            .is_err()
+        );
+    }
+    for (model, mode) in [(vec![9, 31], None), (vec![10, 31], Some(1))] {
+        let mut mock = MockBus::default();
+        mock.push(Request::Read(id, 3, 2), Ok(vec![model]));
+        if let Some(mode) = mode {
+            mock.push(Request::Read(id, 33, 1), Ok(vec![vec![mode]]));
+        }
+        assert!(
+            debug::exchange(
+                &mut mock,
+                &mut settings,
+                &DeviceOp::CommissioningPosition { id, ticks: 2048 }
+            )
+            .is_err()
+        );
+        assert!(mock.expected.is_empty());
+    }
+}
