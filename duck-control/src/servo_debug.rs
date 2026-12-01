@@ -360,7 +360,8 @@ impl SimDevice {
 pub struct ImuReading {
     pub quat: [f64; 4],
     pub gyro: [f64; 3],
-    pub counter: u8,
+    #[serde(default)]
+    pub counter: Option<u8>,
 }
 pub fn quat_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
     [

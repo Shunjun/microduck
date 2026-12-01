@@ -191,6 +191,16 @@ impl<T: RobotIo> Safety<T> {
     pub fn simulate_servo_position(&mut self, id: u8, ticks: i32) -> Result<(), IoError> {
         self.io.simulate_servo_position(id, ticks)
     }
+    pub fn calibration_snapshot(&mut self) -> Result<crate::servo_calibration::Snapshot, IoError> {
+        self.io.calibration_snapshot()
+    }
+    pub fn calibration_apply(
+        &mut self,
+        snapshot: &crate::servo_calibration::Snapshot,
+    ) -> Result<(), IoError> {
+        self.gain = None;
+        self.io.calibration_apply(snapshot)
+    }
     pub fn servo_debug(
         &mut self,
         op: &crate::servo_debug::DeviceOp,

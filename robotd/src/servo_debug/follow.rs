@@ -152,6 +152,12 @@ impl Controller {
                     ticks: measured[i],
                 }
             };
+            if action != Action::Hold {
+                tracing::debug!(target: "servo_debug_diagnostic", id,
+                    reason = ?action, previous_target = targets[i], requested_ticks = measured[i],
+                    load_percent = loads[i], soft = self.status.follow_soft[i],
+                    "Follow selected new goal");
+            }
             match action {
                 Action::Hold => {}
                 Action::Soften => {
@@ -321,6 +327,35 @@ mod tests {
         log.borrow_mut().clear();
         (d, h, c, io, log)
     }
+    #[test]
+    fn unstable_reference_request_is_rejected_without_dropping_support() {
+        let (_dir, h, mut c, mut io, log) = prepare();
+        c.samples.clear();
+        let mut reply = queue(&h, Request::ReferenceCapture);
+        poll(&mut c, &h, &mut io);
+        assert!(reply.try_recv().unwrap().is_err());
+        assert_eq!(c.status.mode, Mode::Follow);
+        assert!(log.borrow().iter().all(|op| matches!(op, DeviceOp::Read)));
+    }
+
+    #[test]
+    fn saving_standard_reference_sends_no_output_or_coordinate_commands() {
+        let (_dir, h, mut c, mut io, log) = prepare();
+        let pose = c.positions().unwrap();
+        for n in 0..10 {
+            c.samples
+                .push_back((Instant::now() - Duration::from_millis(1500 - n * 100), pose));
+        }
+        c.execute(&h.path, &mut io, Request::ReferenceCapture)
+            .unwrap();
+        assert!(
+            log.borrow().is_empty(),
+            "reference capture must not interrupt motor support, even briefly"
+        );
+        assert_eq!(c.status.mode, Mode::Follow);
+        assert_eq!(c.status.reference_ticks, Some(pose));
+    }
+
     fn push(c: &mut Controller, io: &mut Safety<Trace>, at: Instant) -> [i32; NUM_JOINTS] {
         let mut pose = c.positions().unwrap();
         pose[0] += 24;

@@ -752,16 +752,14 @@ fn drop_unloadable_overrides_with(
     }
 }
 
-fn commissioning_required(args: &Args, params: &Params) -> bool {
-    params.bus.driver == params::ServoDriver::Feetech1910
-        && args.sim.is_none()
+fn commissioning_required(args: &Args, _params: &Params) -> bool {
+    args.sim.is_none()
         && (!args.fake || args.servo_calibration.is_some())
-        && hardware::load_feetech_config(
+        && !hardware::initialized(
             args.servo_calibration
                 .as_deref()
                 .unwrap_or(Path::new(FEETECH_CALIBRATION_PATH)),
         )
-        .is_err()
 }
 
 struct RobotState {
@@ -1553,9 +1551,7 @@ fn spawn_control_thread(
     let period = params.period();
     let fake = args.fake;
     let no_policy = args.no_policy;
-    let physical_profile = args.sim.is_none()
-        && (!fake || args.servo_calibration.is_some())
-        && params.bus.driver == params::ServoDriver::Feetech1910;
+    let physical_profile = args.sim.is_none() && (!fake || args.servo_calibration.is_some());
     let sim = args.sim.clone();
     let params = params.clone();
     // So a reload can re-read `[policy]` without a restart. The path rather than the loaded
@@ -1591,9 +1587,7 @@ fn spawn_control_thread(
                     // An operator can also repair or replace the profile on disk. A previously
                     // valid connection must fall back to commissioning if the next one cannot
                     // use it. Only Finish may clear a commissioning session already in progress.
-                    if physical_profile
-                        && hardware::load_feetech_config(&state.servo_debug.path).is_err()
-                    {
+                    if physical_profile && !hardware::initialized(&state.servo_debug.path) {
                         state.servo_debug.bootstrap.store(true, Ordering::Release);
                     }
                     state.servo_debug.start_io_session();
@@ -1602,7 +1596,16 @@ fn spawn_control_thread(
                     let run_params = params.clone();
                     if fake {
                         run_io_session(
-                            FakeIo::at(DEFAULT_POSITION),
+                            FakeIo::at(DEFAULT_POSITION).with_servo_driver(
+                                match params.bus.driver {
+                                    params::ServoDriver::Xl330 => {
+                                        duck_control::servo_calibration::Driver::Xl330
+                                    }
+                                    params::ServoDriver::Feetech1910 => {
+                                        duck_control::servo_calibration::Driver::Feetech1910
+                                    }
+                                },
+                            ),
                             state.clone(),
                             intents.clone(),
                             run_params,
@@ -1766,15 +1769,26 @@ async fn open_bus_waiting(bus: &params::Bus, state: &RobotState) -> Option<BusIo
         && !state.servo_debug.reopen.load(Ordering::Acquire)
     {
         #[cfg(target_os = "linux")]
-        if bus.driver == params::ServoDriver::Feetech1910 {
+        if bus.driver == params::ServoDriver::Feetech1910
+            || state.servo_debug.bootstrap.load(Ordering::Acquire)
+        {
             let opened = if state.servo_debug.bootstrap.load(Ordering::Acquire) {
-                hardware::open_commissioning(&bus.port, &state.servo_debug.path)
+                hardware::open_commissioning(
+                    &bus.port,
+                    &state.servo_debug.path,
+                    motor_driver(bus.driver),
+                )
             } else {
                 BusIo::open_feetech(&bus.port, &state.servo_debug.path)
             };
             match opened {
                 Ok(io) => return Some(io),
                 Err(error) => {
+                    if matches!(error, duck_control::IoError::Calibration(_)) {
+                        // A responding bus with unusable calibration remains repairable
+                        // through the same commissioning IPC, without normal motion.
+                        state.servo_debug.bootstrap.store(true, Ordering::Release);
+                    }
                     attempt = attempt.saturating_add(1);
                     state.startup_bus_failures.store(attempt, Ordering::Relaxed);
                     state
@@ -1801,6 +1815,15 @@ async fn open_bus_waiting(bus: &params::Bus, state: &RobotState) -> Option<BusIo
             &mut adopted,
             &state.servo_debug.path,
         );
+        if opened.is_none()
+            && bus.driver == params::ServoDriver::Xl330
+            && missing.is_empty()
+            && adopted.is_none()
+        {
+            // A readable but incompatible metadata/register set must remain accessible
+            // through the shared restricted commissioning backend.
+            state.servo_debug.bootstrap.store(true, Ordering::Release);
+        }
         // Written down whether or not the rest of the bring-up works: the servo is in the joint
         // now, flashed to its ID, and the next attempt will not see it as new.
         if let Some(id) = adopted {
@@ -1937,6 +1960,32 @@ fn open_bus(
             return None;
         }
     }
+    if !hardware::initialized(calibration) {
+        return None;
+    }
+    let settings = (|| {
+        let snapshot = io.calibration_snapshot()?;
+        let doc: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(calibration)
+                .map_err(|e| duck_control::IoError::Calibration(e.to_string()))?,
+        )
+        .map_err(|e| duck_control::IoError::Calibration(e.to_string()))?;
+        let doc = hardware::hydrate_document(doc, &snapshot)?;
+        let mount = serde_json::from_value(doc["imu_mount"].clone()).map_err(|e| {
+            duck_control::IoError::Calibration(format!("invalid saved IMU mount: {e}"))
+        })?;
+        io.debug_set_imu_mount(mount)?;
+        let settings = serde_json::from_value(doc["joints"].clone())
+            .map_err(|e| duck_control::IoError::Calibration(e.to_string()))?;
+        io.set_calibration(&settings)
+    })();
+    if let Err(error) = settings {
+        if loud {
+            tracing::error!(%error,"XL330 installation metadata could not be loaded");
+        }
+        return None;
+    }
+
     Some(BusIo::Xl330(Box::new(io)))
 }
 
@@ -12364,6 +12413,14 @@ mod hardware_config_tests {
         let joints = duck_control::servo_debug::SimDevice::default().joints;
         let profile = serde_json::json!({"joints":joints,"imu_mount":[1,0,0,0],"current_ma_per_unit":1.5,"speed_rad_s_per_unit":0.2,"notes":"retain"});
         std::fs::write(&path, profile.to_string()).unwrap();
+        assert!(
+            commissioning_required(&args, &params),
+            "legacy host coordinates need explicit migration"
+        );
+        let mut metadata = profile;
+        metadata["servo_calibration_storage"] = serde_json::json!("device-v1");
+        metadata["initialized"] = serde_json::json!(true);
+        std::fs::write(&path, metadata.to_string()).unwrap();
         assert!(!commissioning_required(&args, &params));
         assert!(!commissioning_required(
             &Args::parse_from(["robotd", "--fake"]),

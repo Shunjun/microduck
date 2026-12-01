@@ -86,6 +86,10 @@ impl Controller {
         )?;
         self.samples.clear();
         self.device(io, DeviceOp::Read)?;
+        let snapshot = transaction::begin(path, io)?;
+        if snapshot.driver == duck_control::servo_calibration::Driver::Xl330 {
+            return Err("XL330 uses fixed zero; skip midpoint calibration".into());
+        }
         let ticks = self.positions()?;
         //Compatible: XL330 has no Feetech register-31 coordinate offset. Retain
         // its existing reference-first flow when all healthy readings lack it.
@@ -124,6 +128,9 @@ impl Controller {
                 .map_err(|e| e.to_string())?
                 .0
                 .offset_ticks;
+            tracing::info!(target: "servo_debug_diagnostic", id = joint.id,
+                measured_ticks = ticks[i], previous_offset = observed,
+                requested_offset = ?joint.offset_ticks, "Preparing temporary midpoint offset");
         }
         for key in [
             "commissioning_reference_ticks",
@@ -147,7 +154,19 @@ impl Controller {
         self.status.candidate = None;
         // RAM-only offsets and a volatile draft; Finish is the sole disk commit.
         self.persist_centered(path, io, joints, document, true)?;
-        self.positions()?;
+        let observed = self.positions()?;
+        if has_offsets {
+            for (i, &ticks) in observed.iter().enumerate() {
+                if (ticks - duck_control::feetech1910::offset::MIDPOINT).abs() > 8 {
+                    return Err(format!(
+                        "servo {}: temporary midpoint verification failed: expected 2048, got {ticks}; torque remains off",
+                        JOINT_IDS[i]
+                    ));
+                }
+            }
+        }
+        tracing::info!(target: "servo_debug_diagnostic", ids = ?JOINT_IDS, positions = ?observed,
+            "Measured positions after temporary midpoint preparation");
         Ok(())
     }
     fn stable_reference(&self) -> Result<[i32; NUM_JOINTS], String> {
@@ -183,7 +202,7 @@ impl Controller {
     pub(super) fn capture_reference<T: duck_control::RobotIo>(
         &mut self,
         path: &Path,
-        io: &mut duck_control::safety::Safety<T>,
+        _io: &mut duck_control::safety::Safety<T>,
     ) -> Result<(), String> {
         if !self.status.calibration_required {
             return Err("reference-first capture is for commissioning only".into());
@@ -195,14 +214,23 @@ impl Controller {
         for (joint, previous) in joints.iter_mut().zip(self.status.settings) {
             joint.offset_ticks = previous.offset_ticks;
         }
-        self.save_guided(
-            path,
-            io,
-            joints,
-            pose,
-            [false; NUM_JOINTS],
-            [false; NUM_JOINTS],
-        )
+        // Reference capture changes metadata only: axes are still unknown, and
+        // register offsets stay exactly as prepared. Do not reapply the bus profile
+        // here: that unloads every joint and drops the robot out of its sampled pose.
+        let mut document = self.settings_document(path, &joints)?;
+        document["commissioning_reference_ticks"] = json!(pose);
+        document["commissioning_joint_calibrated"] = json!(([false; NUM_JOINTS]));
+        document["commissioning_mirrored"] = json!(([false; NUM_JOINTS]));
+        self.store_document(path, document, true)?;
+        self.status.settings = joints;
+        self.status.reference_ticks = Some(pose);
+        self.status.joint_calibrated = [false; NUM_JOINTS];
+        self.status.mirrored = [false; NUM_JOINTS];
+        self.status.candidate = None;
+        self.status.saved = self.draft.is_none().then(|| path.display().to_string());
+        tracing::info!(target: "servo_debug_diagnostic", mode = ?self.status.mode,
+            reference_ticks = ?pose, "Captured standard reference without changing servo output");
+        Ok(())
     }
     pub(super) fn calibrate_joint<T: duck_control::RobotIo>(
         &mut self,
@@ -223,10 +251,13 @@ impl Controller {
         if !self.status.calibration_required {
             return Err("guided joint calibration is for commissioning only".into());
         }
-        let pose = self
+        let mut pose = self
             .status
             .reference_ticks
             .ok_or("save the standard pose first")?;
+        let fixed_zero = io
+            .calibration_snapshot()
+            .is_ok_and(|s| s.driver == duck_control::servo_calibration::Driver::Xl330);
         let i = JOINT_IDS
             .iter()
             .position(|j| *j == id)
@@ -253,14 +284,18 @@ impl Controller {
             id,
             offset_ticks: self.status.settings[i].offset_ticks,
             direction: Some(direction),
-            zero_ticks: Some(
-                zero_for_pose(pose[i], direction, DEFAULT_POSITION[i])
-                    .map_err(|e| e.to_string())?,
-            ),
+            zero_ticks: Some(if fixed_zero {
+                2048
+            } else {
+                zero_for_pose(pose[i], direction, DEFAULT_POSITION[i]).map_err(|e| e.to_string())?
+            }),
             min_ticks: Some(min_ticks),
             max_ticks: Some(max_ticks),
         };
-        reference_target(joints[i], DEFAULT_POSITION[i])?;
+        let standard_target = reference_target(joints[i], DEFAULT_POSITION[i])?;
+        if fixed_zero {
+            pose[i] = standard_target.round() as i32;
+        }
         let mut done = self.status.joint_calibrated;
         let mut mirrored = self.status.mirrored;
         done[i] = true;
@@ -270,6 +305,11 @@ impl Controller {
                 return Err("only left-leg joints have an automatic right-leg pair".into());
             }
             let peer = i + 10;
+            if fixed_zero {
+                pose[peer] = (2048.
+                    + DEFAULT_POSITION[peer] * f64::from(direction) * 4096. / std::f64::consts::TAU)
+                    .round() as i32;
+            }
             //Compatible: the supplied symmetric CAD uses the same local encoder-axis
             // convention on both legs, with opposite model angles. Infer the peer
             // direction, but keep its measured reference and mark it as inferred.
@@ -277,10 +317,12 @@ impl Controller {
                 id: JOINT_IDS[peer],
                 offset_ticks: self.status.settings[peer].offset_ticks,
                 direction: Some(direction),
-                zero_ticks: Some(
+                zero_ticks: Some(if fixed_zero {
+                    2048
+                } else {
                     zero_for_pose(pose[peer], direction, DEFAULT_POSITION[peer])
-                        .map_err(|e| e.to_string())?,
-                ),
+                        .map_err(|e| e.to_string())?
+                }),
                 min_ticks: Some(pose[peer] - (max_ticks - pose[i])),
                 max_ticks: Some(pose[peer] - (min_ticks - pose[i])),
             };
@@ -596,8 +638,27 @@ mod tests {
             c.samples
                 .push_back((Instant::now() - Duration::from_millis(1500 - n * 100), pose));
         }
+        c.device(&mut io, DeviceOp::Read).unwrap();
+        let previous_target = c.target;
+        let previous_caps: Vec<_> = c.status.readings.iter().map(|r| r.output_limit).collect();
         c.execute(&h.path, &mut io, Request::ReferenceCapture)
             .unwrap();
+        assert_eq!(
+            c.status.mode,
+            Mode::Follow,
+            "saving the reference must not drop support"
+        );
+        assert_eq!(c.target, previous_target);
+        c.device(&mut io, DeviceOp::Read).unwrap();
+        assert!(c.status.readings.iter().all(|r| r.torque == Some(true)));
+        assert_eq!(
+            c.status
+                .readings
+                .iter()
+                .map(|r| r.output_limit)
+                .collect::<Vec<_>>(),
+            previous_caps
+        );
         assert_eq!(c.status.reference_ticks, Some(pose));
         assert!(
             c.status

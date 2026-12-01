@@ -10,6 +10,29 @@ use crate::model::NUM_JOINTS;
 use std::f64::consts::PI;
 
 impl RobotIo for DynamixelIo {
+    fn debug_imu(&mut self) -> Result<crate::servo_debug::ImuReading> {
+        self.read_debug_imu()
+    }
+    fn debug_set_imu_mount(&mut self, mount: [f64; 4]) -> Result<()> {
+        let norm = mount.iter().map(|x| x * x).sum::<f64>();
+        if !norm.is_finite() || (norm - 1.).abs() > 0.01 {
+            return Err(IoError::Bus("IMU mount must be unit quaternion".into()));
+        }
+        self.set_imu_mount(mount);
+        Ok(())
+    }
+    fn calibration_snapshot(&mut self) -> Result<crate::servo_calibration::Snapshot> {
+        self.snapshot()
+    }
+    fn calibration_apply(&mut self, snapshot: &crate::servo_calibration::Snapshot) -> Result<()> {
+        self.apply_calibration(snapshot)
+    }
+    fn servo_debug(
+        &mut self,
+        op: &crate::servo_debug::DeviceOp,
+    ) -> Result<Vec<crate::servo_debug::JointReading>> {
+        self.debug_execute(op)
+    }
     fn read(&mut self) -> Result<Sensors> {
         let blocks = self
             .controller
@@ -62,17 +85,23 @@ impl RobotIo for DynamixelIo {
             // [0..2] present_pwm, unused · [2..4] current · [4..8] velocity · [8..12] position
             sensors.currents_ma[joint] = (i16::from_le_bytes([block[2], block[3]]) as f64).abs();
             let velocity = i32::from_le_bytes([block[4], block[5], block[6], block[7]]);
-            sensors.velocities[joint] = velocity as f64 * RAD_PER_SEC_PER_COUNT;
+            sensors.velocities[joint] = velocity as f64
+                * RAD_PER_SEC_PER_COUNT
+                * f64::from(self.calibration[joint].direction.unwrap_or(1));
             let position = i32::from_le_bytes([block[8], block[9], block[10], block[11]]);
-            sensors.positions[joint] = (2.0 * PI * position as f64 / 4096.0) - PI;
+            sensors.positions[joint] = ((2.0 * PI * position as f64 / 4096.0) - PI)
+                * f64::from(self.calibration[joint].direction.unwrap_or(1));
         }
 
         Ok(sensors)
     }
 
     fn write(&mut self, targets: &JointTargets) -> Result<()> {
+        let positions = std::array::from_fn::<_, NUM_JOINTS, _>(|i| {
+            targets.positions[i] * f64::from(self.calibration[i].direction.unwrap_or(1))
+        });
         self.controller
-            .sync_write_goal_position(&JOINT_IDS, &targets.positions)
+            .sync_write_goal_position(&JOINT_IDS, &positions)
             .map_err(|e| IoError::Bus(format!("sync_write goal positions: {e}")))
     }
 

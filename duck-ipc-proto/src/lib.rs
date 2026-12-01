@@ -689,7 +689,9 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// API 82 adds reference_prepare before first-pose following; update robotd and Studio together.
 /// API 83 keeps midpoint commissioning volatile until Finish and resets every joint on entry.
 /// API 84 exposes calibration_temporary for browser-independent wizard resume.
-pub const API_VERSION: u32 = 84;
+/// API 85 makes debug IMU counters optional for XL330 and commits device-owned
+/// calibration; robotd, Studio and debug clients must be updated together.
+pub const API_VERSION: u32 = 85;
 
 /// The observation width every policy this robot family runs is built against.
 ///

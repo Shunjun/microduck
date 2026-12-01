@@ -101,11 +101,12 @@ export function Wizard({ info, refresh, done }: WizardProps) {
   const initialStepLoaded = useRef(false)
   const [finishError, setFinishError] = useState('')
   useEffect(() => { setStep(0) }, [info?.effective_port, info?.active_driver])
+  const xl330 = info?.active_driver === 'xl330'
   const count = servoResponseCount(state)
   const verified = !hardwarePending && verifiedFor === serialKey(info) && verifiedAt > 0 && count > 0
   const serialReady = canStartServoCheck(info) && !hardwarePending && !verifying
   const problems = state ? finishProblems(state) : ['等待读取标定状态。']
-  const allowed = [serialReady && verified, !!state?.reference_ticks,
+  const allowed = [serialReady && verified, xl330 || !!state?.reference_ticks,
     guidedJointsReady(state) && !!state && reusablePose(state), imuSaved && !!state && reusableImu(state)]
   useEffect(() => {
     if (!state || !info || info.bus_status === 'reconfiguring' || initialStepLoaded.current) return
@@ -145,12 +146,17 @@ export function Wizard({ info, refresh, done }: WizardProps) {
   async function next() {
     if (step === 0) {
       const resumed = resumeCalibrationStep(state)
-      if (!resumed && !(await confirm('进入摆姿标定？', '请先扶稳鸭子。新建标定会重置全部临时中位和本轮关节进度，完成前不写配置。'))) return
+      if (!resumed && !(await confirm(xl330 ? '进入方向与限位设置？' : '进入摆姿标定？', xl330 ? 'XL330 沿用预设零位。请扶稳鸭子，进入调试后确认安装方向和安全行程。' : '请先扶稳鸭子。新建标定会重置全部临时中位和本轮关节进度，完成前不写配置。'))) return
       await act(async () => {
         const checked = await run('probe')
         if (!servoResponseCount(checked)) throw Error('当前串口没有读到有效舵机，请检查连接')
         const current = resumeCalibrationStep(checked)
         if (current) { setStep(current); setImuSaved(reusableImu(checked)); return }
+        if (xl330) {
+          if (!checked.active) await run('enter')
+          setStep(1)
+          return
+        }
         await startReferenceStep({
           enter: checked.active ? undefined : () => run('enter'),
           prepare: () => run('reference_prepare'),
@@ -161,18 +167,18 @@ export function Wizard({ info, refresh, done }: WizardProps) {
     } else setStep(i => i + 1)
   }
   async function finish() {
-    if (!(await confirm('完成设备标定？', 'robotd 将卸力并重新打开总线。进入操控页后，请另行启用运动。'))) return
+    if (!(await confirm('完成设备标定？', 'robotd 将卸力，把零位偏移与限位写入舵机并逐颗回读验证。验证完成后保存初始化状态，再重新打开总线；运动需要另行启用。'))) return
     setFinishing(true); setFinishError('')
     try { await run('finish'); await refresh(); done(); notify('标定已完成，运动需要另行启用') }
     catch (cause) { setFinishError(cause instanceof Error ? cause.message : String(cause)) }
     finally { setFinishing(false) }
   }
   return <div className="flex min-w-0 flex-col gap-5">
-    <Heading section="首次装机 / 标定向导" title="先让小鸭认识自己的身体。">先验证串口并保存标准零点，再逐关节确认方向和安全行程。</Heading>
+    <Heading section="首次装机 / 标定向导" title="先让小鸭认识自己的身体。">{xl330 ? '先验证串口，沿用预设零位，再确认安装方向和安全行程。' : '先验证串口并保存标准零点，再逐关节确认方向和安全行程。'}</Heading>
     <ol aria-label="标定步骤" className="flex flex-wrap gap-2">{steps.map((name, i) => <li key={name} aria-current={i === step ? 'step' : undefined}>
       <Badge variant={i === step ? 'default' : 'outline'}>{i + 1} · {name}</Badge>
     </li>)}</ol>
-    {step > 0 && <DebugToolbar session={session} commissioning started={() => { setStep(1); setImuSaved(false) }} />}
+    {step > 0 && <DebugToolbar session={session} commissioning driver={info?.active_driver} started={() => { setStep(1); setImuSaved(false) }} />}
     <DebugNotices session={session} />
     {step > 0 && state && !state.active && <p role="status" className="text-sm text-muted-foreground">请先开启调试模式，下方标定功能当前不可用。</p>}
     <fieldset disabled={step > 0 && (!state?.active || busy)} inert={step > 0 && !state?.active || undefined} className="flex min-w-0 flex-col gap-5 disabled:opacity-60">
@@ -187,9 +193,9 @@ export function Wizard({ info, refresh, done }: WizardProps) {
         </HardwareForm>
       </fieldset> : <p>等待读取串口配置…</p>}
     </>}
-    {step === 1 && <ReferenceCapture session={session} />}
+    {step === 1 && <ReferenceCapture session={session} driver={info?.active_driver} />}
     {step === 2 && <>
-      <JointGuide session={session} />
+      <JointGuide session={session} driver={info?.active_driver} />
       <p className="text-sm text-muted-foreground">已暂存 {state?.joint_calibrated.filter(Boolean).length ?? 0} / 15 个关节（包括镜像项）。</p>
       <JointTable session={session} edit={false} />
     </>}

@@ -32,6 +32,22 @@ export async function saveAndVerifyPort({ save, hardware, probe, wait = () => ne
 
 export const demoDegrees = (index: number) => index === 9 ? 5 : 10
 export const DIRECTION_MIN_TICKS = 8
+export const configuredDirection = (direction?: number | null): 1 | -1 => direction === -1 ? -1 : 1
+// The symmetric CAD reverses model angles across the two legs, not encoder directions.
+export const directionDemoSign = (index: number): 1 | -1 => index >= 10 ? -1 : 1
+export interface DirectionCalibration { jointId: number; startTicks: number; demonstrationSign: 1 | -1 }
+export function beginDirectionCalibration(jointId: number, ticks: number, index: number): DirectionCalibration {
+  if (!Number.isInteger(ticks) || ticks < -32767 || ticks > 32767) throw Error('当前舵机读数不可用')
+  return { jointId, startTicks: ticks, demonstrationSign: directionDemoSign(index) }
+}
+export function confirmDirectionCalibration(sample: DirectionCalibration, jointId: number, ticks: number): 1 | -1 {
+  if (sample.jointId !== jointId) throw Error('舵机已切换，请重新校准')
+  const direction = observedDirection(sample.startTicks,
+    sample.demonstrationSign === 1 ? ticks : undefined,
+    sample.demonstrationSign === -1 ? ticks : undefined)
+  if (direction == null) throw Error('位移太小或读数无效，请沿图示方向安全轻转至少 8 刻度（约 0.70°）后再确认')
+  return direction === 1 ? 1 : -1
+}
 export function servoResponseCount(state: Pick<DebugState, 'readings'> | null) {
   return state?.readings.filter(r => Number.isInteger(r.ticks) && !r.error).length ?? 0
 }
@@ -80,12 +96,13 @@ export async function startReferenceStep({ enter, prepare, follow, advance }: Re
 interface DebugSwitchActions {
   run: (op: string, fields?: Record<string, unknown>) => Promise<unknown>
   started?: () => void
+  prepareZero?: boolean
 }
-export async function setDebugEnabled(enabled: boolean, commissioning: boolean, p: number, { run, started }: DebugSwitchActions) {
+export async function setDebugEnabled(enabled: boolean, commissioning: boolean, p: number, { run, started, prepareZero = true }: DebugSwitchActions) {
   if (!enabled) { await run('exit'); return }
   await run('enter')
   if (commissioning) {
-    await run('reference_prepare')
+    if (prepareZero) await run('reference_prepare')
     await run('mode', { mode: 'follow', p })
   }
   started?.()

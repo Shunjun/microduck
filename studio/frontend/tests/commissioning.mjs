@@ -146,3 +146,61 @@ test('resume comes from the robot temporary draft, not a previous browser step',
   assert.equal(resumeCalibrationStep({...state, active:false}), 0)
   assert.equal(resumeCalibrationStep({...state, calibration_temporary:false}), 0)
 })
+
+
+test('one-button direction sampling preserves saved direction and defaults unset directions forward', async () => {
+  const { configuredDirection, directionDemoSign, beginDirectionCalibration, confirmDirectionCalibration } = await import('../src/lib/commissioning.ts')
+  assert.equal(configuredDirection(undefined), 1)
+  assert.equal(configuredDirection(null), 1)
+  assert.equal(configuredDirection(-1), -1)
+  assert.equal(configuredDirection(1), 1)
+  for (let i = 0; i < 5; i++) assert.equal(directionDemoSign(i), -directionDemoSign(i + 10))
+  const left = beginDirectionCalibration(20, 2100, 0)
+  assert.equal(confirmDirectionCalibration(left, 20, 2108), 1)
+  assert.equal(confirmDirectionCalibration(left, 20, 2092), -1)
+  const right = beginDirectionCalibration(10, 2100, 10)
+  assert.equal(confirmDirectionCalibration(right, 10, 2092), 1)
+  assert.throws(() => confirmDirectionCalibration(left, 21, 2108), /重新校准/)
+  assert.throws(() => confirmDirectionCalibration(left, 20, 2107), /8/)
+  assert.throws(() => beginDirectionCalibration(20, NaN, 0), /读数/)
+})
+
+test('preset endpoints use model coordinates, reference pose and installation direction', async () => {
+  const { presetAngles, ticksForAngle, angleForTicks, captureLimit } = await import('../src/lib/joint-limits.ts')
+  assert.deepEqual(presetAngles(0), [-25, 30])
+  assert.deepEqual(presetAngles(10), [-30, 25])
+  assert.deepEqual(presetAngles(9), [-5, 30])
+  for (const direction of [1, -1]) {
+    const ticks = ticksForAngle(-20, 2048, 20, direction)
+    assert.ok(Math.abs(angleForTicks(ticks, 2048, 20, direction) + 20) < .05)
+    assert.deepEqual(captureLimit([-25, 30], -18), [-18, 30])
+    assert.deepEqual(captureLimit([-25, 30], 22), [-25, 22])
+  }
+  assert.deepEqual(captureLimit([-90, 60], 10, 20), [10, 60])
+  assert.deepEqual(captureLimit([-90, 60], 30, 20), [-90, 30])
+  assert.throws(() => captureLimit([-90, 60], 20, 20), /零位/)
+  assert.throws(() => captureLimit([-25, 30], 0), /零位/)
+  assert.throws(() => captureLimit([-25, 30], NaN), /读数/)
+  assert.deepEqual(presetAngles(0), [-25, 30], 'reset presets must not be mutated by another joint')
+})
+
+test('UI preset angles stay aligned with the checked-in simulation kinematics', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const { presetAngles } = await import('../src/lib/joint-limits.ts')
+  const xml = await readFile(new URL('../../../kinematics/assets/alpha/robot_walk.xml', import.meta.url), 'utf8')
+  const names = ['left_hip_yaw','left_hip_roll','left_hip_pitch','left_knee','left_ankle','neck_pitch','head_pitch','head_yaw','head_roll',null,'right_hip_yaw','right_hip_roll','right_hip_pitch','right_knee','right_ankle']
+  for (let i=0; i<names.length; i++) {
+    if (!names[i]) continue
+    const joint = [...xml.matchAll(/<joint\b[^>]*>/g)].find(m => m[0].includes(`name="${names[i]}"`))?.[0]
+    const range = /range="([^"]+)"/.exec(joint)?.[1].split(/\s+/).map(Number)
+    assert.ok(range, names[i])
+    range.forEach((r,j) => assert.ok(Math.abs(r*180/Math.PI-presetAngles(i)[j]) < .001, names[i]))
+  }
+})
+
+test('reopening XL330 commissioning skips zero preparation', async () => {
+  const { setDebugEnabled } = await import('../src/lib/commissioning.ts')
+  const calls = []
+  await setDebugEnabled(true, true, 20, { prepareZero:false, run:async (op) => calls.push(op) })
+  assert.deepEqual(calls, ['enter','mode'])
+})

@@ -25,6 +25,53 @@ impl FeetechIo<SerialBus> {
     }
 }
 impl<B: RegisterBus> FeetechIo<B> {
+    /// Construct from device-owned offset/limits without replaying host values.
+    /// The caller must hydrate config from a fresh hardware snapshot first.
+    pub fn from_registers(mut bus: B, config: Config) -> Result<Self> {
+        config.validate()?;
+        let ids: Vec<_> = config.joints.iter().map(|joint| joint.id).collect();
+        let actual = super::calibration::snapshot(&mut bus, &ids)?;
+        for (joint, registers) in config.joints.iter().zip(&actual.joints) {
+            if registers.model != 7946
+                || registers.firmware != [3, 46]
+                || registers.mode != 4
+                || !registers.locked
+            {
+                return Err(crate::IoError::Calibration(format!(
+                    "servo {}: device-owned calibration capability unverified; requires HD1910 firmware 3.46, mode 4 and lock 1",
+                    joint.id
+                )));
+            }
+            if joint.offset_ticks != Some(registers.offset)
+                || joint.min_ticks != registers.min
+                || joint.max_ticks != registers.max
+            {
+                return Err(crate::IoError::Calibration(format!(
+                    "servo {}: configuration disagrees with hardware calibration registers",
+                    joint.id
+                )));
+            }
+            let raw: [u8; 2] = bus
+                .read(joint.id, 56, 2)?
+                .try_into()
+                .map_err(|_| fail("short startup position read"))?;
+            let position = super::feedback::signed_magnitude(u16::from_le_bytes(raw));
+            if !(0..=4095).contains(&position) {
+                return Err(crate::IoError::Calibration(format!(
+                    "servo {}: feedback {position} is outside the single-turn command range; enter commissioning to clear volatile turns while unloaded",
+                    joint.id
+                )));
+            }
+        }
+        Ok(Self {
+            bus: FeetechBus::new(bus, ids, config.imu_mount)?,
+            config,
+            last_slow: None,
+            offsets_ready: true,
+            offsets_required: [true; NUM_JOINTS],
+        })
+    }
+
     pub fn new(mut bus: B, config: Config) -> Result<Self> {
         config.validate()?;
         let offsets: Vec<_> = config
@@ -44,6 +91,26 @@ impl<B: RegisterBus> FeetechIo<B> {
     }
 }
 impl<B: RegisterBus> RobotIo for FeetechIo<B> {
+    fn calibration_snapshot(&mut self) -> Result<crate::servo_calibration::Snapshot> {
+        let ids: Vec<_> = self.config.joints.iter().map(|joint| joint.id).collect();
+        super::calibration::snapshot(&mut self.bus.bus, &ids)
+    }
+    fn calibration_apply(&mut self, snapshot: &crate::servo_calibration::Snapshot) -> Result<()> {
+        self.offsets_ready = false;
+        self.offsets_required = [true; NUM_JOINTS];
+        let ids: Vec<_> = self.config.joints.iter().map(|joint| joint.id).collect();
+        if snapshot
+            .joints
+            .iter()
+            .map(|joint| joint.id)
+            .collect::<Vec<_>>()
+            != ids
+        {
+            return Err(fail("calibration IDs/order must match configured bus"));
+        }
+        super::calibration::apply(&mut self.bus.bus, snapshot)
+    }
+
     fn debug_imu(&mut self) -> Result<crate::servo_debug::ImuReading> {
         super::debug::read_imu(&mut self.bus.bus)
     }
@@ -168,5 +235,86 @@ impl<B: RegisterBus> RobotIo for FeetechIo<B> {
     }
     fn imu_stale(&self) -> ImuStale {
         self.bus.imu_stale()
+    }
+}
+
+#[cfg(test)]
+mod register_startup_tests {
+    use super::*;
+    struct ReadOnlyBus;
+    impl RegisterBus for ReadOnlyBus {
+        fn read(&mut self, id: u8, address: u8, length: u8) -> Result<Vec<u8>> {
+            if id == 200 {
+                return Ok(vec![1, 0, 0, 0x44, 0x4d, 200, 0, 0, 1, 0]);
+            }
+            Ok(match address {
+                0 => vec![3, 46, 0, 10, 31, id],
+                3 => vec![10, 31],
+                33 => vec![4],
+                31 => vec![100, 128],
+                9 => vec![100, 0, 60, 15],
+                55 => vec![1],
+                _ => vec![0; length as usize],
+            })
+        }
+        fn sync_read(&mut self, _: &[u8], _: u8, _: u8) -> Result<Vec<Vec<u8>>> {
+            unreachable!()
+        }
+        fn sync_write(&mut self, _: &[u8], _: u8, _: &[Vec<u8>]) -> Result<()> {
+            panic!("startup must not write servo registers")
+        }
+    }
+    fn config() -> Config {
+        Config {
+            joints: std::array::from_fn(|i| super::super::JointCalibration {
+                id: i as u8 + 1,
+                zero_ticks: 2048,
+                offset_ticks: Some(-100),
+                direction: 1,
+                min_ticks: 100,
+                max_ticks: 3900,
+            }),
+            imu_mount: [1., 0., 0., 0.],
+            speed_rad_s_per_unit: 1.,
+            current_ma_per_unit: 1.,
+        }
+    }
+    #[test]
+    fn register_startup_checks_hardware_without_replay() {
+        let io = FeetechIo::from_registers(ReadOnlyBus, config()).unwrap();
+        assert!(io.offsets_ready);
+        assert!(io.offsets_required.iter().all(|v| *v));
+    }
+    #[test]
+    fn register_startup_refuses_host_values_that_disagree_with_hardware() {
+        for field in 0..3 {
+            let mut c = config();
+            match field {
+                0 => c.joints[14].offset_ticks = Some(-99),
+                1 => c.joints[14].min_ticks = 101,
+                _ => c.joints[14].max_ticks = 3899,
+            };
+            assert!(FeetechIo::from_registers(ReadOnlyBus, c).is_err());
+        }
+    }
+    #[test]
+    fn register_startup_rejects_multiturn_feedback_without_writing_a_goal() {
+        struct MultiturnBus;
+        impl RegisterBus for MultiturnBus {
+            fn read(&mut self, id: u8, address: u8, length: u8) -> Result<Vec<u8>> {
+                if address == 56 {
+                    return Ok(10240u16.to_le_bytes().to_vec());
+                }
+                ReadOnlyBus.read(id, address, length)
+            }
+            fn sync_read(&mut self, _: &[u8], _: u8, _: u8) -> Result<Vec<Vec<u8>>> {
+                unreachable!()
+            }
+            fn sync_write(&mut self, _: &[u8], _: u8, _: &[Vec<u8>]) -> Result<()> {
+                panic!("invalid startup feedback must not generate writes")
+            }
+        }
+        assert!(matches!(FeetechIo::from_registers(MultiturnBus, config()),
+            Err(crate::IoError::Calibration(message)) if message.contains("10240")));
     }
 }

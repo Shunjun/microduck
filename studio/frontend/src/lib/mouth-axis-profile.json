@@ -1,0 +1,11 @@
+{
+  "schema": "microduck.preview.mouth-axis.v1",
+  "parent_body": "jaw_soft",
+  "position_mm": [3.1, 0, -18],
+  "axis_parent": [0.00000064, 1, 0],
+  "zero_angle": "original_cad_pose",
+  "moving_parts": ["jaw", "jaw_soft"],
+  "fixed_parts": ["soft_mouth_top"],
+  "reference_pose_rad": [0, -0.0873, -0.4579, -0.0049, 0.453, 0.3491, 0.3491, 0, 0, 0, 0, 0.0873, 0.4579, 0.0049, -0.453],
+  "model_sha256": "1280f0ca6ab7cee9d4ea11a9815d0e8e81d4e0804aa87621153e953444b38f09"
+}
