@@ -199,6 +199,7 @@ pub(super) fn can_move(op: &crate::servo_debug::DeviceOp) -> bool {
         op,
         DeviceOp::Position { .. }
             | DeviceOp::FollowPosition { .. }
+            | DeviceOp::CommissioningPosition { .. }
             | DeviceOp::Torque { on: true, .. }
             | DeviceOp::OutputLimit { limit: 1.., .. }
     )

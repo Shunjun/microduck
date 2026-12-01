@@ -133,3 +133,48 @@ export async function verifySerialStep(run: CalibrationRun, presetZero = false) 
   if (!servoResponseCount(state)) throw Error('当前串口没有读到有效舵机，请检查连接')
   return { state, step: resumeCalibrationStep(state, true, presetZero) }
 }
+
+interface LimitMoveInput {
+  state: Pick<DebugState, 'active' | 'joint_states' | 'readings'>
+  fresh: boolean
+  id: number
+  ticks: number
+  endpoints: number[]
+  reference: number
+  validEndpoints: boolean
+}
+export function limitMoveRequest({ state, fresh, id, ticks, endpoints, reference, validEndpoints }: LimitMoveInput) {
+  const problem = jointMotionProblem(state, fresh, id)
+  if (problem) throw Error(problem)
+  const reading = state.readings.find(reading => reading.id === id)
+  const [min_ticks, max_ticks] = endpoints
+  if (!validEndpoints || endpoints.length !== 2 || min_ticks >= max_ticks || !validGuidedEndpoints(min_ticks, max_ticks, reference))
+    throw Error('请先设置包含标准姿态的有效限位')
+  if (min_ticks < 0 || max_ticks > 4095) throw Error('当前预览限位必须在 0～4095 刻度范围内')
+  if (reading!.ticks! < min_ticks || reading!.ticks! > max_ticks) throw Error('请先将当前关节摆回限位区间内')
+  if (!Number.isInteger(ticks) || ticks < 0 || ticks > 4095) throw Error('移动目标必须在 0～4095 刻度范围内')
+  if (ticks < min_ticks || ticks > max_ticks) throw Error('移动目标超出当前限位')
+  return { id, ticks, min_ticks, max_ticks }
+}
+
+
+export function jointMotionProblem(state: Pick<DebugState, 'active' | 'joint_states' | 'readings'>, fresh: boolean, id: number) {
+  if (!state.active) return '请先开启调试模式'
+  const joint = state.joint_states.find(joint => joint.id === id)
+  if (joint?.mode === 'moving') return '请等待当前关节移动完成'
+  if (joint?.mode !== 'hold' && joint?.mode !== 'follow') return '请先让当前关节进入保持或跟随状态'
+  const reading = state.readings.find(reading => reading.id === id)
+  if (!fresh || !Number.isInteger(reading?.ticks) || reading?.error) return '请等待当前关节的新鲜有效读数'
+  if (reading?.torque !== true) return '请先让当前关节进入保持或跟随状态'
+  return null
+}
+
+export function uniformJointMode(states: DebugState['joint_states'] | undefined): DebugState['mode'] | '' {
+  if (!states?.length) return ''
+  const mode = states[0].mode
+  return mode !== 'moving' && states.every(joint => joint.mode === mode) ? mode : ''
+}
+export async function applyDebugGain(run: DebugSwitchActions['run'], draft: string) {
+  const { p } = debugModeRequest('hold', draft, 0)
+  return run('gain', { id: null, p })
+}

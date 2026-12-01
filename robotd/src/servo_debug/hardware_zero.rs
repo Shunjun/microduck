@@ -45,8 +45,7 @@ impl Controller {
         mut document: Value,
         pending: bool,
     ) -> Result<(), String> {
-        self.target = None;
-        self.status.moving = false;
+        self.stop_all();
         self.status.mode = Mode::Off;
         self.device(
             io,
@@ -56,7 +55,7 @@ impl Controller {
             },
         )?;
         self.samples.clear();
-        self.reset_follow();
+        self.stop_all();
         self.device(io, DeviceOp::Read)?;
         let offsets = std::array::from_fn(|i| {
             self.status

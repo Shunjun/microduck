@@ -88,10 +88,11 @@ test('after a saved pose an unloaded servo can be adjusted before commissioning 
     active: true,
     moving: false,
     mode: 'off',
+    joint_states:complete.settings.map(j=>({id:j.id,mode:'off',target_ticks:null})),
     calibration_required: true,
   }
   assert.ok(canEditZero(session, joint))
-  for (const change of [{ mode: 'hold' }, { moving: true }, { active: false }])
+  for (const change of [{ joint_states:session.joint_states.map((j,i)=>({...j,mode:i===1?'hold':'off'})) }, { moving: true }, { active: false }])
     assert.equal(canEditZero({ ...session, ...change }, joint), false)
   assert.equal(canEditZero(session, { ...joint, zero_ticks: null }), false)
 })

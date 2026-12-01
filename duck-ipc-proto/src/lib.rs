@@ -714,7 +714,9 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// calibration; robotd, Studio and debug clients must be updated together.
 /// API 86 combines the fork commissioning API with upstream seated skills and
 /// chorale performance beacons. Update all IPC components together.
-pub const API_VERSION: u32 = 87;
+/// API 88 adds per-joint debug states, individual mode control and staged limit
+/// previews. Update robotd, Studio and debug clients together.
+pub const API_VERSION: u32 = 88;
 
 /// The observation width every policy this robot family runs is built against.
 ///

@@ -74,5 +74,5 @@ export function canStartServoCheck(info: Hardware | null) {
 }
 
 export function canEditZero(state: DebugState, joint: Joint) {
-  return state.active && state.mode === 'off' && !state.moving && joint.zero_ticks != null
+  return state.active && state.joint_states.length === 15 && state.joint_states.every(joint => joint.mode === 'off') && !state.moving && joint.zero_ticks != null
 }

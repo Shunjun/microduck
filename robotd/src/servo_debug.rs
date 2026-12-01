@@ -17,12 +17,16 @@ use std::{
 };
 use tokio::sync::oneshot;
 pub(crate) mod checkpoint;
+mod commanded;
 mod commissioning;
 mod draft;
 mod encoder_fault;
 mod follow;
 pub(crate) mod hardware_zero;
 mod imu_flow;
+mod joint_control;
+pub use joint_control::JointState;
+use joint_control::{JointControl, JointRuntime, ResumeMode};
 pub(crate) mod transaction;
 
 // Output drive ceiling, not 25% of a measured shaft torque. SRAM only.
@@ -73,9 +77,20 @@ pub enum Request {
         mode: Mode,
         p: u8,
     },
+    JointMode {
+        id: u8,
+        mode: Mode,
+        p: Option<u8>,
+    },
     Position {
         id: u8,
         ticks: i32,
+    },
+    MoveToLimit {
+        id: u8,
+        ticks: i32,
+        min_ticks: i32,
+        max_ticks: i32,
     },
     Torque {
         id: Option<u8>,
@@ -123,6 +138,7 @@ pub struct Status {
     pub p: u8,
     pub follow_output_limit: u16,
     pub follow_soft: [bool; NUM_JOINTS],
+    pub joint_states: [JointState; NUM_JOINTS],
     pub reference_ticks: Option<[i32; NUM_JOINTS]>,
     pub joint_calibrated: [bool; NUM_JOINTS],
     pub mirrored: [bool; NUM_JOINTS],
@@ -157,7 +173,7 @@ impl Status {
         let saved_progress = checkpoint::load(path);
         let checkpoint_error = saved_progress.as_ref().err().cloned();
         let saved_progress = saved_progress.ok().flatten();
-        let document = saved_progress
+        let mut document = saved_progress
             .as_ref()
             .map(|c| c.document.clone())
             .unwrap_or_else(|| {
@@ -166,7 +182,18 @@ impl Status {
                     .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                     .unwrap_or(Value::Null)
             });
+        let legacy_host = bootstrap
+            && saved_progress.is_none()
+            && document["servo_calibration_storage"] != "device-v1";
+        if bootstrap && saved_progress.is_none() {
+            document = host_metadata_only(document);
+        }
         let calibration_error = checkpoint_error.or_else(|| {
+            if legacy_host {
+                return Some(
+                    "calibration incomplete; start commissioning from device registers".into(),
+                );
+            }
             bootstrap
                 .then(|| {
                     crate::hardware::validate_for_finish(path)
@@ -201,6 +228,7 @@ impl Status {
             p: 20,
             follow_output_limit: FOLLOW_OUTPUT_LIMIT,
             follow_soft: [false; NUM_JOINTS],
+            joint_states: std::array::from_fn(|i| JointControl::Off.summary(JOINT_IDS[i])),
             reference_ticks: serde_json::from_value(
                 document["commissioning_reference_ticks"].clone(),
             )
@@ -342,9 +370,7 @@ pub struct Controller {
     last_read: Option<Instant>,
     samples: VecDeque<(Instant, [i32; NUM_JOINTS])>,
     imu_samples: VecDeque<(Instant, duck_control::servo_debug::ImuReading)>,
-    target: Option<[f64; NUM_JOINTS]>,
-    follow: [Option<follow::Follow>; NUM_JOINTS],
-    output_limits: [Option<u16>; NUM_JOINTS],
+    joints: [JointRuntime; NUM_JOINTS],
     encoder_fault: encoder_fault::Guard,
     draft: Option<draft::Draft>,
     saved_settings: Option<[JointSetting; NUM_JOINTS]>,
@@ -362,9 +388,7 @@ impl Controller {
             last_read: None,
             samples: VecDeque::new(),
             imu_samples: VecDeque::new(),
-            target: None,
-            follow: [None; NUM_JOINTS],
-            output_limits: [None; NUM_JOINTS],
+            joints: std::array::from_fn(|i| JointRuntime::new(JOINT_IDS[i])),
             encoder_fault: encoder_fault::Guard::default(),
             draft: None,
             saved_settings: None,
@@ -383,16 +407,20 @@ impl Controller {
             op,
             DeviceOp::Torque { on: true, .. }
                 | DeviceOp::Position { .. }
+                | DeviceOp::CommissioningPosition { .. }
                 | DeviceOp::FollowPosition { .. }
         ) {
             self.may_hold = true;
         }
         // Diagnostic only: distinguish an attempted host goal from an acknowledged bus write.
-        if let DeviceOp::Position { id, ticks } | DeviceOp::FollowPosition { id, ticks } = &op {
+        if let DeviceOp::Position { id, ticks }
+        | DeviceOp::FollowPosition { id, ticks }
+        | DeviceOp::CommissioningPosition { id, ticks } = &op
+        {
             let previous_target = JOINT_IDS
                 .iter()
                 .position(|joint| joint == id)
-                .and_then(|i| self.target.map(|targets| targets[i]));
+                .and_then(|i| self.joints[i].target());
             let measured = self
                 .status
                 .readings
@@ -407,9 +435,46 @@ impl Controller {
                 "Debug bus operation failed");
             e.to_string()
         })?;
-        if let DeviceOp::Position { id, ticks } | DeviceOp::FollowPosition { id, ticks } = &op {
+        if let DeviceOp::Position { id, ticks }
+        | DeviceOp::FollowPosition { id, ticks }
+        | DeviceOp::CommissioningPosition { id, ticks } = &op
+        {
             tracing::debug!(target: "servo_debug_diagnostic", id, requested_ticks = ticks,
                 "Goal write sent; servo acceptance requires feedback");
+        }
+        // These register writes include verified readback. Refresh only the
+        // confirmed fields; a register write is not a new position sample.
+        match op {
+            DeviceOp::Gain { id, p } => {
+                for reading in &mut self.status.readings {
+                    if id.is_none_or(|id| reading.id == id) {
+                        reading.p = Some(p);
+                    }
+                }
+            }
+            DeviceOp::OutputLimit { id, limit } => self.cache_verified_limit(id, limit),
+            _ => {}
+        }
+        if let DeviceOp::Torque { id, on } = op {
+            // The adapter verifies torque register readback before returning.
+            // Preserve the position timestamp; only this verified field changes.
+            for reading in &mut self.status.readings {
+                if id.is_none_or(|id| reading.id == id) {
+                    reading.torque = Some(on);
+                }
+            }
+            if !on && let Some(id) = id {
+                let index = JOINT_IDS
+                    .iter()
+                    .position(|&joint| joint == id)
+                    .ok_or("unknown joint")?;
+                if let Some(limit) = self.joints[index].original_output_limit {
+                    io.servo_debug(&DeviceOp::OutputLimit { id, limit })
+                        .map_err(|e| format!("servo {id}: restore output limit: {e}"))?;
+                    self.cache_verified_limit(id, limit);
+                    self.joints[index].original_output_limit = None;
+                }
+            }
         }
         if matches!(
             op,
@@ -419,22 +484,35 @@ impl Controller {
             }
         ) {
             self.may_hold = false;
-            self.reset_follow();
+            self.stop_all();
             // Restore original per-servo ceilings only after all-off was confirmed.
             for (i, &id) in JOINT_IDS.iter().enumerate() {
-                if let Some(limit) = self.output_limits[i] {
+                if let Some(limit) = self.joints[i].original_output_limit {
                     io.servo_debug(&DeviceOp::OutputLimit { id, limit })
                         .map_err(|e| format!("servo {id}: restore output limit: {e}"))?;
-                    self.output_limits[i] = None;
+                    self.cache_verified_limit(id, limit);
+                    self.joints[i].original_output_limit = None;
                 }
             }
         }
         if matches!(op, DeviceOp::Read) {
             self.may_hold |= readings.iter().any(|r| r.torque == Some(true));
             self.status.readings = readings;
+            for joint in &mut self.joints {
+                if self
+                    .status
+                    .readings
+                    .iter()
+                    .find(|r| r.id == joint.id)
+                    .is_some_and(|r| r.torque == Some(false))
+                {
+                    joint.control = JointControl::Off;
+                }
+            }
+            self.sync_joint_status();
             self.status.sampled_ms = self.started.elapsed().as_millis() as u64;
             self.last_read = Some(Instant::now());
-            if self.status.mode == Mode::Follow && !self.status.moving {
+            if self.only_passive_follow() {
                 let pending = self.encoder_fault.pending();
                 if self
                     .encoder_fault
@@ -447,8 +525,10 @@ impl Controller {
                     }
                     self.status.error = Some(encoder_fault::WARNING.into());
                     self.samples.clear();
-                    for state in self.follow.iter_mut().flatten() {
-                        state.interrupt();
+                    for joint in &mut self.joints {
+                        if let JointControl::Follow(state) = &mut joint.control {
+                            state.interrupt();
+                        }
                     }
                     return Ok(());
                 }
@@ -462,6 +542,11 @@ impl Controller {
         }
         Ok(())
     }
+    fn cache_verified_limit(&mut self, id: u8, limit: u16) {
+        if let Some(reading) = self.status.readings.iter_mut().find(|r| r.id == id) {
+            reading.output_limit = Some(limit);
+        }
+    }
     fn motion_failed<T: duck_control::RobotIo>(
         &mut self,
         io: &mut duck_control::safety::Safety<T>,
@@ -472,15 +557,13 @@ impl Controller {
             follow_output_limit = self.status.follow_output_limit,
             soft_states = ?self.status.follow_soft,
             may_hold = self.may_hold, moving = self.status.moving,
-            target_ticks = ?self.target,
+            joint_states = ?self.status.joint_states,
             feedback_age_ms = ?self.last_read.map(|t| t.elapsed().as_millis() as u64),
             readings = %serde_json::to_string(&self.status.readings).unwrap_or_default(),
             "Servo debug failure; requesting all-joint unload");
-        self.target = None;
-        self.status.moving = false;
+        self.stop_all();
         self.status.mode = Mode::Off;
         self.samples.clear();
-        self.reset_follow();
         match self.device(
             io,
             DeviceOp::Torque {
@@ -525,6 +608,7 @@ impl Controller {
         if expired {
             self.status.error =
                 Some(self.motion_failed(io, "encoder status 0x02 persisted for 200ms".into()));
+            self.sync_joint_status();
             *hub.latest.lock().unwrap() = self.status.clone();
         }
         let pending = hub.queue.lock().unwrap().pop_front();
@@ -533,12 +617,16 @@ impl Controller {
             && Instant::now() < pending.until
         {
             let finish = matches!(pending.request, Request::Finish);
-            let reference_capture = matches!(
+            let preserves_support = matches!(
                 pending.request,
                 Request::ReferenceCapture
                     | Request::ImuPoseCapture { .. }
                     | Request::ImuCapture { .. }
                     | Request::ImuSave
+                    | Request::JointCalibration { .. }
+                    | Request::JointMode { .. }
+                    | Request::Position { .. }
+                    | Request::MoveToLimit { .. }
             );
             let persist = matches!(
                 pending.request,
@@ -556,6 +644,10 @@ impl Controller {
                     Request::Status
                         | Request::Exit
                         | Request::Torque { on: false, .. }
+                        | Request::JointMode {
+                            mode: Mode::Off,
+                            ..
+                        }
                         | Request::Mode {
                             mode: Mode::Off,
                             ..
@@ -568,14 +660,18 @@ impl Controller {
             } else {
                 self.execute(&hub.path, io, pending.request)
             };
-            // Reference capture is metadata-only. A rejected sample or failed draft
-            // save cannot have changed motor state; keep its existing support.
+            // Rejected metadata and motion preflight preserve support. Joint-mode
+            // transitions handle hardware failures internally; motion IO faults are
+            // handled by the control tick.
             if result.is_err()
-                && !reference_capture
+                && !preserves_support
                 && !paused
                 && (self.may_hold
-                    || self.status.mode != Mode::Off
-                    || self.output_limits.iter().any(Option::is_some))
+                    || !self.all_off()
+                    || self
+                        .joints
+                        .iter()
+                        .any(|j| j.original_output_limit.is_some()))
             {
                 let reason = result.unwrap_err();
                 result = Err(self.motion_failed(io, reason));
@@ -600,6 +696,7 @@ impl Controller {
                 self.status.error = Some(e.clone());
             }
             hub.active.store(self.status.active, Ordering::Relaxed);
+            self.sync_joint_status();
             *hub.latest.lock().unwrap() = self.status.clone();
             let _ = pending.reply.send(result.map(|_| self.status.clone()));
         }
@@ -607,7 +704,12 @@ impl Controller {
             && self.last_read.is_none_or(|t| {
                 t.elapsed()
                     >= Duration::from_millis(
-                        if self.status.mode == Mode::Follow && !self.status.moving {
+                        if self.any_moving()
+                            || self
+                                .joints
+                                .iter()
+                                .any(|j| matches!(j.control, JointControl::Follow(_)))
+                        {
                             20
                         } else {
                             100
@@ -661,69 +763,26 @@ impl Controller {
                 {
                     self.samples.pop_front();
                 }
-                if let Some(target) = self.target {
-                    if self.status.mode == Mode::Follow && !self.status.moving {
-                        self.follow_tick(io, &measured, Instant::now())?;
-                    } else if self.status.mode != Mode::Off {
-                        // Prevalidate the entire pose before any joint is written.
-                        let next: Vec<i32> = target
-                            .iter()
-                            .enumerate()
-                            .map(|(i, t)| {
-                                let at = f64::from(measured[i]);
-                                (at + (*t - at).clamp(-12., 12.)).round() as i32
-                            })
-                            .collect();
-                        let initial_follow = self.status.calibration_required
-                            && self.status.mode == Mode::Follow
-                            && !self.status.moving;
-                        if !initial_follow {
-                            for (j, t) in self.status.settings.iter().zip(&next) {
-                                j.checked_target(*t).map_err(|e| e.to_string())?;
-                            }
-                        }
-                        let mut reached = true;
-                        for (i, &t) in next.iter().enumerate() {
-                            if self.status.readings.get(i).and_then(|r| r.torque) != Some(true) {
-                                continue;
-                            }
-                            if (target[i] - f64::from(measured[i])).abs() > 8. {
-                                reached = false;
-                            }
-                            self.device(
-                                io,
-                                if initial_follow {
-                                    DeviceOp::FollowPosition {
-                                        id: JOINT_IDS[i],
-                                        ticks: t,
-                                    }
-                                } else {
-                                    DeviceOp::Position {
-                                        id: JOINT_IDS[i],
-                                        ticks: t,
-                                    }
-                                },
-                            )?;
-                        }
-                        if reached {
-                            self.status.moving = false;
-                        }
-                    }
-                }
+                // Each subset advances on the same fresh frame. An explicit movement
+                // never pauses followers or targets belonging to other joints.
+                self.follow_tick(io, &measured, Instant::now())?;
+                self.command_tick(io, &measured)?;
+                self.sync_joint_status();
                 Ok::<(), String>(())
             })();
             if let Err(e) = result {
-                self.status.error = Some(if self.may_hold || self.status.mode != Mode::Off {
+                self.status.error = Some(if self.may_hold || !self.all_off() {
                     self.motion_failed(io, e)
                 } else {
                     e
                 });
                 self.samples.clear();
-                self.target = None;
-                self.status.moving = false;
+                self.stop_all();
             }
+            self.sync_joint_status();
             *hub.latest.lock().unwrap() = self.status.clone();
         }
+        self.sync_joint_status();
         self.status.active
     }
     fn execute<T: duck_control::RobotIo>(
@@ -732,6 +791,7 @@ impl Controller {
         io: &mut duck_control::safety::Safety<T>,
         r: Request,
     ) -> Result<(), String> {
+        self.sync_joint_status();
         self.status.error = None;
         if matches!(r, Request::Enter) {
             if transaction::pending(path)
@@ -745,8 +805,7 @@ impl Controller {
                     !crate::hardware::initialized(path),
                 );
             }
-            self.target = None;
-            self.status.moving = false;
+            self.stop_all();
             self.device(io, DeviceOp::Read)?;
             self.status.active = true;
             // Pause normal output even if entry subsequently reports a bus error.
@@ -768,48 +827,69 @@ impl Controller {
                     self.status.settings = serde_json::from_value(hydrated["joints"].clone())
                         .map_err(|e| e.to_string())?;
                     self.saved_settings = Some(self.status.settings);
-                } else if let Ok(snapshot) = io.calibration_snapshot()
-                    && snapshot.driver == duck_control::servo_calibration::Driver::Xl330
-                {
-                    transaction::begin(path, io)?;
-                    let joints = std::array::from_fn(|i| {
-                        let r = &snapshot.joints[i];
-                        JointSetting {
-                            id: r.id,
-                            zero_ticks: Some(2048),
-                            offset_ticks: Some(r.offset),
-                            direction: self.status.settings[i].direction.or(Some(1)),
-                            min_ticks: Some(r.min),
-                            max_ticks: Some(r.max),
+                } else if let Ok(snapshot) = io.calibration_snapshot() {
+                    if snapshot.driver == duck_control::servo_calibration::Driver::Xl330 {
+                        transaction::begin(path, io)?;
+                        let joints = std::array::from_fn(|i| {
+                            let r = &snapshot.joints[i];
+                            JointSetting {
+                                id: r.id,
+                                zero_ticks: Some(2048),
+                                offset_ticks: Some(r.offset),
+                                direction: self.status.settings[i].direction.or(Some(1)),
+                                min_ticks: Some(r.min),
+                                max_ticks: Some(r.max),
+                            }
+                        });
+                        let pose = std::array::from_fn(|i| {
+                            reference_target(joints[i], DEFAULT_POSITION[i])
+                                .unwrap_or(2048.)
+                                .round() as i32
+                        });
+                        let mut document = settings_document_in(self.document(path)?, &joints)?;
+                        document["commissioning_reference_ticks"] = json!(pose);
+                        document["commissioning_pending"] = json!(true);
+                        document["speed_rad_s_per_unit"] =
+                            json!(duck_control::xl330::config::RAD_PER_SEC_PER_COUNT);
+                        document["current_ma_per_unit"] = json!(1.0);
+                        let mount = self
+                            .status
+                            .imu_mount
+                            .unwrap_or(duck_control::xl330::imu::DEFAULT_MOUNT);
+                        document["imu_mount"] = json!(mount);
+                        self.status.settings = joints;
+                        self.status.reference_ticks = Some(pose);
+                        self.status.speed_rad_s_per_unit =
+                            Some(duck_control::xl330::config::RAD_PER_SEC_PER_COUNT);
+                        self.status.current_ma_per_unit = Some(1.0);
+                        self.status.imu_mount = Some(mount);
+                        self.status.calibration_temporary = true;
+                        self.draft = Some(draft::Draft {
+                            document,
+                            restore: joints,
+                        });
+                    } else if self.status.calibration_required {
+                        // Start from the actual registers, never legacy encoder fields on the host.
+                        snapshot.validate().map_err(|e| e.to_string())?;
+                        if snapshot.joints.iter().map(|j| j.id).collect::<Vec<_>>() != JOINT_IDS {
+                            return Err(
+                                "snapshot must contain this robot's ordered 15 joints".into()
+                            );
                         }
-                    });
-                    let pose = std::array::from_fn(|i| {
-                        reference_target(joints[i], DEFAULT_POSITION[i])
-                            .unwrap_or(2048.)
-                            .round() as i32
-                    });
-                    let mut document = settings_document_in(self.document(path)?, &joints)?;
-                    document["commissioning_reference_ticks"] = json!(pose);
-                    document["commissioning_pending"] = json!(true);
-                    document["speed_rad_s_per_unit"] =
-                        json!(duck_control::xl330::config::RAD_PER_SEC_PER_COUNT);
-                    document["current_ma_per_unit"] = json!(1.0);
-                    let mount = self
-                        .status
-                        .imu_mount
-                        .unwrap_or(duck_control::xl330::imu::DEFAULT_MOUNT);
-                    document["imu_mount"] = json!(mount);
-                    self.status.settings = joints;
-                    self.status.reference_ticks = Some(pose);
-                    self.status.speed_rad_s_per_unit =
-                        Some(duck_control::xl330::config::RAD_PER_SEC_PER_COUNT);
-                    self.status.current_ma_per_unit = Some(1.0);
-                    self.status.imu_mount = Some(mount);
-                    self.status.calibration_temporary = true;
-                    self.draft = Some(draft::Draft {
-                        document,
-                        restore: joints,
-                    });
+                        transaction::begin(path, io)?;
+                        let mut joints = self.status.settings;
+                        for (joint, actual) in joints.iter_mut().zip(&snapshot.joints) {
+                            joint.offset_ticks = Some(actual.offset);
+                        }
+                        let mut document = settings_document_in(self.document(path)?, &joints)?;
+                        document["commissioning_pending"] = json!(true);
+                        self.status.settings = joints;
+                        self.status.calibration_temporary = true;
+                        self.draft = Some(draft::Draft {
+                            document,
+                            restore: joints,
+                        });
+                    }
                 }
             }
             self.device(
@@ -820,7 +900,7 @@ impl Controller {
             )?;
             self.status.active = true;
             self.status.mode = Mode::Off;
-            self.target = None;
+            self.stop_all();
             self.samples.clear();
             return Ok(());
         }
@@ -832,6 +912,10 @@ impl Controller {
                     | Request::Exit
                     | Request::Finish
                     | Request::Torque { on: false, .. }
+                    | Request::JointMode {
+                        mode: Mode::Off,
+                        ..
+                    }
                     | Request::Mode {
                         mode: Mode::Off,
                         ..
@@ -923,6 +1007,24 @@ impl Controller {
                 self.status.saved = self.draft.is_none().then(|| path.display().to_string());
             }
             Request::Finish => {
+                if transaction::committed(path)? {
+                    // EEPROM is already centered. Retire the durable completion record before
+                    // attempting to normalize any older raw-frame draft or cached readings.
+                    transaction::recover(path, io)?;
+                    let actual = io.calibration_snapshot().map_err(|e| e.to_string())?;
+                    let doc =
+                        crate::hardware::hydrate_document(calibration_document(path)?, &actual)
+                            .map_err(|e| e.to_string())?;
+                    let joints = checkpoint::settings(&doc)?;
+                    self.status = Status::from_profile(path, self.status.simulated, false);
+                    self.status.settings = joints;
+                    self.saved_settings = Some(joints);
+                    self.draft = None;
+                    self.stop_all();
+                    self.stop_all();
+                    self.last_read = None;
+                    return Ok(());
+                }
                 if self.status.imu_calibration.unfinished() {
                     return Err("complete all IMU pose captures or calibrate the saved installation before finishing".into());
                 }
@@ -936,8 +1038,8 @@ impl Controller {
                             .into(),
                     );
                 }
-                self.target = None;
-                self.status.moving = false;
+                let (centered, doc) = self.commit_document(path)?;
+                self.stop_all();
                 self.device(
                     io,
                     DeviceOp::Torque {
@@ -945,9 +1047,9 @@ impl Controller {
                         on: false,
                     },
                 )?;
-                let doc = self.document(path)?;
-                transaction::commit(path, io, &self.status.settings, doc)?;
-                self.saved_settings = Some(self.status.settings);
+                transaction::commit(path, io, &centered, doc)?;
+                self.status.settings = centered;
+                self.saved_settings = Some(centered);
                 self.draft = None;
                 self.status.calibration_temporary = false;
                 self.status.calibration_checkpoint = false;
@@ -1014,8 +1116,7 @@ impl Controller {
                 self.status.saved = self.draft.is_none().then(|| path.display().to_string());
             }
             Request::Exit => {
-                self.target = None;
-                self.status.moving = false;
+                self.stop_all();
                 self.device(
                     io,
                     DeviceOp::Torque {
@@ -1026,12 +1127,11 @@ impl Controller {
                 self.discard_draft(path, io)?;
                 self.status.active = false;
                 self.status.mode = Mode::Off;
-                self.target = None;
-                self.status.moving = false;
+                self.stop_all();
             }
             Request::Scan => self.device(io, DeviceOp::Read)?,
             Request::SetZero { id, ticks } => {
-                if self.status.mode != Mode::Off || self.status.moving {
+                if !self.all_off() {
                     return Err("unload before editing a joint zero".into());
                 }
                 let i = JOINT_IDS
@@ -1080,7 +1180,7 @@ impl Controller {
                 self.status.settings = session;
             }
             Request::Settings { joints } => {
-                if self.status.mode != Mode::Off {
+                if !self.all_off() {
                     return Err("unload before changing mechanical settings".into());
                 }
                 check_settings(&joints)?;
@@ -1093,7 +1193,7 @@ impl Controller {
                 self.status.settings = joints;
                 self.status.candidate = None;
                 self.samples.clear();
-                self.target = None;
+                self.stop_all();
             }
             Request::Mode { mode, p } => {
                 if mode != Mode::Off
@@ -1110,8 +1210,7 @@ impl Controller {
                     return Err("set follow output above zero before enabling follow".into());
                 }
                 if mode == Mode::Off {
-                    self.target = None;
-                    self.status.moving = false;
+                    self.stop_all();
                     self.device(
                         io,
                         DeviceOp::Torque {
@@ -1123,8 +1222,7 @@ impl Controller {
                     return Ok(());
                 }
                 // A mode change must never write new targets under an old powered hold.
-                self.target = None;
-                self.status.moving = false;
+                self.stop_all();
                 self.device(
                     io,
                     DeviceOp::Torque {
@@ -1133,13 +1231,16 @@ impl Controller {
                     },
                 )?;
                 self.status.mode = Mode::Off;
-                self.reset_follow();
+                self.stop_all();
                 self.device(io, DeviceOp::Read)?;
                 let pose = self.positions()?;
                 if mode != Mode::Off {
                     let initial_follow = self.status.calibration_required && mode == Mode::Follow;
-                    if !initial_follow {
-                        for (j, &t) in self.status.settings.iter().zip(&pose) {
+                    for (j, &t) in self.status.settings.iter().zip(&pose) {
+                        if !(0..=4095).contains(&t) {
+                            return Err("joint position outside single-turn range".into());
+                        }
+                        if !self.status.calibration_required {
                             j.checked_target(t).map_err(|e| e.to_string())?;
                         }
                     }
@@ -1167,7 +1268,7 @@ impl Controller {
                             })
                             .collect::<Result<_, _>>()?;
                         for (i, &limit) in original.iter().enumerate() {
-                            self.output_limits[i] = Some(limit);
+                            self.joints[i].original_output_limit = Some(limit);
                             self.device(
                                 io,
                                 DeviceOp::OutputLimit {
@@ -1188,6 +1289,11 @@ impl Controller {
                                     id: JOINT_IDS[i],
                                     ticks,
                                 }
+                            } else if self.status.calibration_required {
+                                DeviceOp::CommissioningPosition {
+                                    id: JOINT_IDS[i],
+                                    ticks,
+                                }
                             } else {
                                 DeviceOp::Position {
                                     id: JOINT_IDS[i],
@@ -1198,7 +1304,14 @@ impl Controller {
                     }
                     self.device(io, DeviceOp::Gain { id: None, p })?;
                     self.device(io, DeviceOp::Torque { id: None, on: true })?;
-                    self.target = Some(pose.map(f64::from));
+                    for (joint, target) in self.joints.iter_mut().zip(pose) {
+                        joint.control = if mode == Mode::Follow {
+                            JointControl::Follow(follow::Follow::new(target))
+                        } else {
+                            JointControl::Hold { target }
+                        };
+                    }
+                    self.sync_joint_status();
                 } else {
                     self.device(
                         io,
@@ -1207,66 +1320,87 @@ impl Controller {
                             on: false,
                         },
                     )?;
-                    self.target = None;
+                    self.stop_all();
                 }
                 self.status.mode = mode;
                 self.status.p = p;
-                self.status.moving = false;
             }
+            Request::JointMode { id, mode, p } => self.set_joint_mode(io, id, mode, p)?,
             Request::Torque { id, on } => {
-                let previous_target = self.target.take();
-                self.status.moving = false;
                 if on {
                     return Err(
                         "use hold/follow to establish measured targets before enabling torque"
                             .into(),
                     );
                 }
-                self.device(io, DeviceOp::Torque { id, on })?;
-                if id.is_some() {
-                    self.target = previous_target;
+                if let Some(id) = id {
+                    self.set_joint_mode(io, id, Mode::Off, None)?;
                 } else {
+                    self.stop_all();
+                    self.device(
+                        io,
+                        DeviceOp::Torque {
+                            id: None,
+                            on: false,
+                        },
+                    )?;
                     self.status.mode = Mode::Off;
                 }
-                self.status.moving = false;
             }
             Request::Gain { id, p } => {
                 self.device(io, DeviceOp::Gain { id, p })?;
-            }
-            Request::Position { id, ticks } => {
-                if self.status.mode == Mode::Off {
-                    return Err("enable hold/follow first".into());
+                if id.is_none() {
+                    self.status.p = p;
                 }
-                let i = JOINT_IDS
-                    .iter()
-                    .position(|v| *v == id)
-                    .ok_or("unknown joint")?;
-                self.status.settings[i]
-                    .checked_target(ticks)
-                    .map_err(|e| e.to_string())?;
-                let mut pose = self.positions()?.map(f64::from);
-                pose[i] = f64::from(ticks);
-                self.leave_soft_for_motion(io)?;
-                self.target = Some(pose);
-                self.status.moving = true;
-                self.samples.clear();
+            }
+            Request::Position { id, ticks } => self.begin_command(io, id, ticks, None)?,
+            Request::MoveToLimit {
+                id,
+                ticks,
+                min_ticks,
+                max_ticks,
+            } => {
+                self.begin_command(io, id, ticks, Some([min_ticks, max_ticks]))?;
             }
             Request::Home => {
-                if self.status.mode == Mode::Off {
+                if self.all_off() {
                     return Err("enable hold/follow before returning to zero".into());
                 }
-                let mut pose = [0.; NUM_JOINTS];
-                for (i, j) in self.status.settings.iter().enumerate() {
-                    pose[i] = reference_target(*j, DEFAULT_POSITION[i])?;
+                if self.any_moving() {
+                    return Err(
+                        "wait for the active joint movements before returning all joints to zero"
+                            .into(),
+                    );
                 }
-                self.leave_soft_for_motion(io)?;
-                self.target = Some(pose);
-                self.status.moving = true;
+                let measured = self.positions()?;
+                let mut goals = [None; NUM_JOINTS];
+                for (i, joint) in self.joints.iter().enumerate() {
+                    if matches!(joint.control, JointControl::Off) {
+                        continue;
+                    }
+                    let target = reference_target(self.status.settings[i], DEFAULT_POSITION[i])?
+                        .round() as i32;
+                    self.status.settings[i]
+                        .checked_target(measured[i])
+                        .map_err(|e| e.to_string())?;
+                    self.status.settings[i]
+                        .checked_target(target)
+                        .map_err(|e| e.to_string())?;
+                    if !(0..=4095).contains(&measured[i]) || !(0..=4095).contains(&target) {
+                        return Err("home target outside single-turn range".into());
+                    }
+                    goals[i] = Some(target);
+                }
+                for (i, goal) in goals.into_iter().enumerate() {
+                    if let Some(goal) = goal {
+                        self.begin_command(io, JOINT_IDS[i], goal, None)?;
+                    }
+                }
                 self.samples.clear();
             }
             Request::Capture => {
                 self.positions()?;
-                if self.status.moving
+                if self.any_moving()
                     || self.samples.len() < 8
                     || self.samples.front().unwrap().0.elapsed() < Duration::from_millis(750)
                 {
@@ -1318,11 +1452,36 @@ impl Controller {
             }
             Request::Enter | Request::Status => {}
         }
+        self.sync_joint_status();
         Ok(())
     }
 }
 // Partial profiles can be written in any wizard step. The original bytes are backed up
 // by write_document even when an invalid JSON root has to be replaced.
+/// Host files retain metadata; only identity-bound checkpoints retain pending encoder work.
+fn host_metadata_only(mut document: Value) -> Value {
+    //Compatible: discard encoder fields/progress from pre-device-v1 unfinished host profiles.
+    if let Some(rows) = document["joints"].as_array_mut() {
+        for row in rows {
+            if let Some(row) = row.as_object_mut() {
+                for field in ["zero_ticks", "offset_ticks", "min_ticks", "max_ticks"] {
+                    row.remove(field);
+                }
+            }
+        }
+    }
+    if let Some(doc) = document.as_object_mut() {
+        for field in [
+            "commissioning_reference_ticks",
+            "commissioning_joint_calibrated",
+            "commissioning_mirrored",
+            "commissioning_midpoint_prepared",
+        ] {
+            doc.remove(field);
+        }
+    }
+    document
+}
 fn calibration_document(path: &Path) -> Result<Value, String> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(serde_json::from_slice::<Value>(&bytes)
@@ -1550,7 +1709,7 @@ mod workflow_tests {
         write_document(&h.path, &doc).unwrap();
         c.execute(&h.path, &mut io, finish()).unwrap();
         assert!(!c.status.active);
-        assert!(c.target.is_none());
+        assert!(c.targets().is_none());
         assert_eq!(io.gain(), None);
         let reopened = Hub::new(h.path.clone(), true, false);
         let mut c = Controller::new(&reopened);
@@ -1670,7 +1829,7 @@ mod workflow_tests {
         assert_eq!(c.status.settings[i].zero_ticks, Some(2048));
         assert_eq!(c.status.settings[i].offset_ticks, Some(52));
         assert!(
-            c.target.is_none(),
+            c.targets().is_none(),
             "saving a zero must not command movement"
         );
         assert_eq!(c.status.mode, Mode::Off);
@@ -1698,7 +1857,7 @@ mod workflow_tests {
         .unwrap();
         c.execute(&h.path, &mut io, Request::Home).unwrap();
         let expected_target = 2048. + DEFAULT_POSITION[i] * 4096. / std::f64::consts::TAU;
-        assert_eq!(c.target.unwrap()[i], expected_target);
+        assert_eq!(c.targets().unwrap()[i], expected_target.round());
     }
     #[test]
     fn individual_zero_requires_saved_calibration_unloaded_and_valid_limits() {
@@ -1851,7 +2010,7 @@ mod workflow_tests {
                 .iter()
                 .all(|r| r.torque == Some(false) && r.output_limit == Some(1000))
         );
-        assert!(c.output_limits.iter().all(Option::is_none));
+        assert!(c.joints.iter().all(|j| j.original_output_limit.is_none()));
     }
 
     #[test]
@@ -1890,9 +2049,11 @@ mod workflow_tests {
         let mut c = Controller::new(&h);
         c.status.active = true;
         c.status.mode = Mode::Follow;
-        c.target = Some([2048.; NUM_JOINTS]);
+        c.test_targets([2048.; NUM_JOINTS]);
         c.may_hold = true;
-        c.output_limits = [Some(1000); NUM_JOINTS];
+        for joint in &mut c.joints {
+            joint.original_output_limit = Some(1000);
+        }
         let mut fake = FakeIo::new();
         for r in &mut fake.debug_device.readings {
             r.torque = Some(true);
@@ -1902,7 +2063,7 @@ mod workflow_tests {
         let mut io = Safety::new(fake, SafetyConfig::default());
         c.tick(&h, &mut io, true);
         assert_eq!(c.status.mode, Mode::Off);
-        assert!(c.target.is_none());
+        assert!(c.targets().is_none());
         assert!(!c.may_hold());
         assert!(
             c.status
@@ -2102,9 +2263,9 @@ mod transition_tests {
                 .contains("limit readback mismatch")
         );
         assert_eq!(c.status.mode, Mode::Off);
-        assert!(c.target.is_none());
+        assert!(c.targets().is_none());
         assert!(!c.may_hold());
-        assert!(c.output_limits.iter().all(Option::is_none));
+        assert!(c.joints.iter().all(|j| j.original_output_limit.is_none()));
         c.device(&mut io, DeviceOp::Read).unwrap();
         assert!(
             c.status
@@ -2122,7 +2283,9 @@ mod transition_tests {
         c.status.active = true;
         c.status.mode = Mode::Follow;
         c.may_hold = true;
-        c.output_limits = [Some(1000); NUM_JOINTS];
+        for joint in &mut c.joints {
+            joint.original_output_limit = Some(1000);
+        }
         let mut fake = FakeIo::new();
         for r in &mut fake.debug_device.readings {
             r.torque = Some(true);
@@ -2142,7 +2305,11 @@ mod transition_tests {
                 .contains("unconfirmed")
         );
         assert!(c.may_hold());
-        assert_eq!(c.output_limits, [Some(1000); NUM_JOINTS]);
+        assert!(
+            c.joints
+                .iter()
+                .all(|j| j.original_output_limit == Some(1000))
+        );
         c.device(&mut io, DeviceOp::Read).unwrap();
         assert!(
             c.status
@@ -2157,8 +2324,34 @@ mod transition_tests {
         let path = dir.path().join("profile.json");
         let h = Hub::new(path.clone(), true, true);
         let mut c = Controller::new(&h);
-        c.status.active = true;
-        let mut io = Safety::new(
+        let mut good = Safety::new(FakeIo::new(), SafetyConfig::default());
+        c.execute(&path, &mut good, Request::Enter).unwrap();
+        c.execute(&path, &mut good, Request::ReferencePrepare)
+            .unwrap();
+        let mut joints = duck_control::servo_debug::SimDevice::default().joints;
+        for (joint, prepared) in joints.iter_mut().zip(c.status.settings) {
+            joint.offset_ticks = prepared.offset_ticks;
+        }
+        let mut doc = c.settings_document(&path, &joints).unwrap();
+        doc["imu_mount"] = json!([1, 0, 0, 0]);
+        c.persist_centered(&path, &mut good, joints, doc, true)
+            .unwrap();
+        c.execute(
+            &path,
+            &mut good,
+            Request::Units {
+                speed_rad_s_per_unit: 0.1,
+                current_ma_per_unit: 2.0,
+            },
+        )
+        .unwrap();
+        let checkpoint = std::fs::read(checkpoint::path(&path)).unwrap();
+        assert!(
+            !path.exists(),
+            "pending encoder work belongs to the checkpoint"
+        );
+        assert!(crate::hardware::load_feetech_config(&path).is_err());
+        let mut failed = Safety::new(
             Trace {
                 fake: FakeIo::new(),
                 log: vec![],
@@ -2167,29 +2360,12 @@ mod transition_tests {
             },
             SafetyConfig::default(),
         );
-        c.status.settings = duck_control::servo_debug::SimDevice::default().joints;
-        let doc = json!({"joints":c.status.settings,"imu_mount":[1,0,0,0]});
-        write_document(&path, &doc).unwrap();
-        c.execute(
-            &path,
-            &mut io,
-            Request::Units {
-                speed_rad_s_per_unit: 0.1,
-                current_ma_per_unit: 2.0,
-            },
-        )
-        .unwrap();
-        let profile = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(profile()["commissioning_pending"], true);
-        assert!(
-            crate::hardware::load_feetech_config(&path).is_err(),
-            "restarting must not skip Finish"
-        );
-        assert!(c.execute(&path, &mut io, Request::Finish).is_err());
-        assert_eq!(profile()["commissioning_pending"], true);
-        let mut recovered = Safety::new(FakeIo::new(), SafetyConfig::default());
-        c.execute(&path, &mut recovered, Request::Finish).unwrap();
-        assert!(profile().get("commissioning_pending").is_none());
+        assert!(c.execute(&path, &mut failed, Request::Finish).is_err());
+        assert_eq!(std::fs::read(checkpoint::path(&path)).unwrap(), checkpoint);
+        assert!(!crate::hardware::initialized(&path));
+        c.execute(&path, &mut good, Request::Finish).unwrap();
+        let profile: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(profile.get("commissioning_pending").is_none());
         assert!(crate::hardware::initialized(&path));
     }
 
@@ -2235,8 +2411,7 @@ mod transition_tests {
             let mut c = Controller::new(&h);
             c.status.active = true;
             c.status.mode = Mode::Follow;
-            c.target = Some([2500.; NUM_JOINTS]);
-            c.status.moving = true;
+            c.test_targets([2500.; NUM_JOINTS]);
             let mut io = Safety::new(
                 Trace {
                     fake: FakeIo::new(),
@@ -2247,7 +2422,7 @@ mod transition_tests {
                 SafetyConfig::default(),
             );
             assert!(c.execute(&h.path, &mut io, req).is_err());
-            assert!(c.target.is_none());
+            assert!(c.targets().is_none());
             assert!(!c.status.moving);
             assert!(c.status.active);
         }

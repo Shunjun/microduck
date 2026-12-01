@@ -1,0 +1,10 @@
+# 0.23.14 follow-up: staging and explicit joint motion
+- JointCalibration saves raw current-frame joint metadata/checkpoint only. Do not normalize/reapply offsets or unload; normalize geometry for validation and defer hardware frame change to final Finish.
+- Normalize pending document before Finish validation and transaction commit; retain restartable raw-frame checkpoints.
+- Add internal DeviceOp::CommissioningPosition for controller-validated commissioning movement; keep offset-ready and physical single-turn guards. Never use follow-state targets as commanded endpoint goals.
+- Controller owns per-servo runtime instances; each owns explicit Off/Hold/Follow/Moving state and target. Remove global commanded index and parallel authoritative targets. Run different servo moves concurrently while other followers continue. Each completed move restores its own prior mode; individual off cancels only itself, batch off/exit/fatal bus fault cancels all.
+- Add Request::MoveToLimit {id,ticks,min_ticks,max_ticks} for unsaved endpoint preview. Requires active commissioning, saved standard reference, active torque mode, fresh/healthy measured feedback, bounds including reference and target. Does not save/mark joint complete.
+- API 88; endpoint buttons next to degree inputs send move_to_limit with the current valid raw bounds, disabled when the selected servo is off/moving/stale or inputs are invalid, allowing concurrent commands to different servos. Explicit movements advance at most 12 ticks per valid feedback cycle, with no-progress and total-time guards.
+- Tests: save emits no servo writes and preserves torque/mode/targets even on rejected persistence; move pauses follow and only selected joint changes; invalid bounds/no mode rejects; stop/fault cancels command; Finish still persists centered 2048 offsets/limits; checkpoint resume unchanged.
+
+- Serialize authoritative per-servo snapshots as joint_states; add joint_mode request. Global mode remains batch context only. Keep zero offset fine-tuning/bus configuration gated on all servos unloaded.

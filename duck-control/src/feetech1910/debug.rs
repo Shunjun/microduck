@@ -58,7 +58,9 @@ pub fn exchange<B: RegisterBus>(
     }
     let mut write: Option<(Vec<u8>, u8, Vec<Vec<u8>>)> = None;
     match op {
-        DeviceOp::Position { id, ticks } | DeviceOp::FollowPosition { id, ticks } => {
+        DeviceOp::Position { id, ticks }
+        | DeviceOp::FollowPosition { id, ticks }
+        | DeviceOp::CommissioningPosition { id, ticks } => {
             if !(0..=4095).contains(ticks) {
                 return Err(error(format!(
                     "servo {id}: goal {ticks} outside position-mode command range 0..4095; prepare midpoint before enabling follow"
@@ -68,7 +70,7 @@ pub fn exchange<B: RegisterBus>(
                 .iter()
                 .find(|j| j.id == *id)
                 .ok_or_else(|| error("unknown joint"))?;
-            if !matches!(op, DeviceOp::FollowPosition { .. }) {
+            if matches!(op, DeviceOp::Position { .. }) {
                 j.checked_target(*ticks)?;
             }
             write = Some((
@@ -316,6 +318,31 @@ pub fn read_imu<B: RegisterBus>(bus: &mut B) -> Result<crate::servo_debug::ImuRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn commissioning_position_requires_verified_offsets_before_transport_access() {
+        use crate::RobotIo;
+        let (port, _peer) = serialport::TTYPort::pair().unwrap();
+        let mut io = CommissioningIo {
+            bus: SerialBus {
+                port: Box::new(port),
+                protocol: rustypot::DynamixelProtocolHandler::v1(),
+                diagnostics: Default::default(),
+            },
+            settings: crate::servo_debug::settings(),
+            offsets_ready: false,
+            offsets_required: [true; NUM_JOINTS],
+        };
+        let error = io
+            .servo_debug(&DeviceOp::CommissioningPosition {
+                id: crate::JOINT_IDS[0],
+                ticks: 2048,
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("offset not verified"));
+    }
+
     struct Bus {
         writes: Vec<(Vec<u8>, u8)>,
         missing: Option<u8>,

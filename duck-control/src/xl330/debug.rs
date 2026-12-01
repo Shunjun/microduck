@@ -59,6 +59,20 @@ trait RawBus {
     fn read(&mut self, id: u8, addr: u8, len: u8) -> Result<Vec<u8>>;
     fn write(&mut self, id: u8, addr: u8, bytes: Vec<u8>) -> Result<()>;
 }
+
+fn commissioning_position(bus: &mut impl RawBus, id: u8, ticks: i32) -> Result<()> {
+    if !JOINT_IDS.contains(&id) {
+        return Err(error("unknown XL330 id"));
+    }
+    if !(0..=4095).contains(&ticks) {
+        return Err(error("commissioning position outside live frame 0..4095"));
+    }
+    let r = registers(bus, id)?;
+    if !(r.min..=r.max).contains(&ticks) {
+        return Err(error("XL330 target outside hardware limits"));
+    }
+    bus.write(id, 116, ticks.to_le_bytes().to_vec())
+}
 impl RawBus for Xl330Controller {
     fn read(&mut self, id: u8, addr: u8, len: u8) -> Result<Vec<u8>> {
         self.read_raw_data(id, addr, len)
@@ -264,6 +278,9 @@ impl DynamixelIo {
         match op {
             DeviceOp::Read => {}
             DeviceOp::Configure { joints } => self.set_calibration(joints)?,
+            DeviceOp::CommissioningPosition { id, ticks } => {
+                commissioning_position(&mut self.controller, *id, *ticks)?;
+            }
             DeviceOp::Position { id, ticks } | DeviceOp::FollowPosition { id, ticks } => {
                 let i = JOINT_IDS
                     .iter()
@@ -461,5 +478,33 @@ mod tests {
         assert_eq!(pwm_feedback(885).unwrap(), 1000);
         assert_eq!(pwm_feedback(-885).unwrap(), 0x400 | 1000);
         assert!(pwm_feedback(886).is_err());
+    }
+
+    #[test]
+    fn commissioning_position_encodes_live_frame_without_torque_or_offset_changes() {
+        let mut bus = MemoryBus::knee();
+        for ticks in [0i32, 3500, 4095] {
+            commissioning_position(&mut bus, 13, ticks).unwrap();
+            assert_eq!(&bus.memory[116..120], &ticks.to_le_bytes());
+        }
+        assert_eq!(bus.writes, vec![116, 116, 116]);
+        assert_eq!(bus.memory[64], 1);
+        assert_eq!(&bus.memory[20..24], &(-512i32).to_le_bytes());
+    }
+
+    #[test]
+    fn commissioning_position_rejects_invalid_frame_and_preflight_without_writes() {
+        let mut bus = MemoryBus::knee();
+        for ticks in [-1, 4096, i32::MIN, i32::MAX] {
+            assert!(commissioning_position(&mut bus, 13, ticks).is_err());
+        }
+        bus.memory[48..52].copy_from_slice(&3000i32.to_le_bytes());
+        assert!(commissioning_position(&mut bus, 13, 3500).is_err());
+        bus.memory[11] = 1;
+        assert!(commissioning_position(&mut bus, 13, 2048).is_err());
+        bus.memory[11] = 3;
+        bus.memory[0] = 0;
+        assert!(commissioning_position(&mut bus, 13, 2048).is_err());
+        assert!(bus.writes.is_empty());
     }
 }
