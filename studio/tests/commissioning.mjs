@@ -59,7 +59,7 @@ async function start(extra = []) {
     catch { connection.destroy(); return false; }
   }, 'fake IPC socket never appeared');
   socket.on('data', data);
-  await call('hello', { api_version: 86, client: 'studio-commissioning-test' });
+  await call('hello', { api_version: 87, client: 'studio-commissioning-test' });
 }
 function ctl(args) {
   const r = spawnSync(fileURLToPath(new URL('../../target/debug/robotctl', import.meta.url)), ['--robot-socket', socketPath, ...args], { encoding:'utf8', timeout:15000 });
@@ -97,8 +97,10 @@ try {
   await assert.rejects(readFile(calibration), { code: 'ENOENT' });
   await debug('exit');
   const cancelled = await debug('status');
-  assert.equal(cancelled.calibration_temporary, false);
-  assert.ok(cancelled.settings.every(j => j.offset_ticks === 0), 'cancel preserves restored observed offsets for the next Enter');
+  assert.equal(cancelled.calibration_checkpoint, true);
+  assert.equal(cancelled.active, false);
+  assert.equal(cancelled.reference_prepared, false);
+  assert.equal(cancelled.reference_ticks, null);
   await assert.rejects(readFile(calibration), { code: 'ENOENT' });
   await debug('enter');
   repeated = await debug('reference_prepare');
@@ -112,6 +114,8 @@ try {
   repeated = await debug('reference_prepare');
   // Restore this simulator joint to its standard-pose coordinate for the capture fixture.
   await debug('simulate_position', { id: 13, ticks: scan.readings.find(r => r.id === 13).ticks });
+  await pause(2200);
+  await debug('reference_capture');
   // Leave headroom for the later midpoint adjustment: shifting a full 0..4095
   // interval would create invalid EEPROM endpoints. Simulator fixture only.
   await debug('settings', { joints: repeated.settings.map(j => ({ ...j, direction: 1, min_ticks: 500, max_ticks: 3500 })) });
@@ -140,11 +144,24 @@ try {
   assert.equal(afterZero.ticks - 2048, beforeZero.ticks - 2100, 'normalization must preserve the requested physical angle');
   assert.equal((await readdir(work)).some(name => name.endsWith('.bak')), false, 'temporary saves must not create file backups');
   await debug('units', { speed_rad_s_per_unit: .01, current_ma_per_unit: .1 }); // Simulator values only.
+  const checkpointState = await debug('status');
+  await stop(); await start();
+  const resumed = await debug('status');
+  assert.equal(resumed.calibration_checkpoint, true);
+  assert.equal(resumed.active, false);
+  assert.equal(resumed.mode, 'off');
+  assert.deepEqual(resumed.settings, checkpointState.settings, 'saved per-step progress survives robotd restart');
+  await debug('enter');
+  assert.equal((await debug('status')).mode, 'off', 'resuming must not enable follow');
+  assert.ok((await debug('scan')).readings.every(r => r.torque === false));
+  await pause(2200);
   await debug('imu_capture', { mount: [1, 0, 0, 0] }); await debug('imu_save');
   await assert.rejects(readFile(calibration), { code: 'ENOENT' });
   const finished = await debug('finish');
   assert.equal(finished.calibration_required, false);
   assert.equal(finished.calibration_temporary, false);
+  assert.equal(finished.calibration_checkpoint, false);
+  assert.ok(!(await readdir(work)).some(name => name.endsWith('.commissioning.json')));
   await until(async () => !(await call('robot.hardware')).calibration_required, 'normal state did not resume');
   const committed = JSON.parse(await readFile(calibration, 'utf8'));
   assert.equal(committed.commissioning_pending, undefined);
@@ -156,7 +173,7 @@ try {
     'completed host metadata must not retain encoder zero, offset or limits');
   assert.equal(committed.commissioning_reference_ticks, undefined);
   await stop(); await start();
-  assert.equal((await call('robot.hardware')).calibration_required, false, 'only completed calibration survives restart');
+  assert.equal((await call('robot.hardware')).calibration_required, false, 'completed calibration survives restart');
   await stop();
 
   await start(['--port', '/dev/ttyS7']);

@@ -5,7 +5,7 @@ use super::{
     diagnostics::Diagnostics,
     fail,
     feedback::ServoFeedback,
-    imu::{IMU_ID, ImuDiagnostics, ImuV1},
+    imu::{IMU_ID, ImuDiagnostics, ImuV1, validate_identity},
 };
 use crate::io::{ImuStale, Result};
 use rustypot::DynamixelProtocolHandler;
@@ -189,12 +189,7 @@ impl<B: RegisterBus> FeetechBus<B> {
         validate_ids(&ids)?;
         let imu = ImuV1::new(mount)?;
         let identity = bus.read(IMU_ID, 0, 10)?;
-        if identity.len() != 10 || identity[0..5] != [1, 0, 0, 0x44, 0x4d] || identity[5] != IMU_ID
-        {
-            return Err(fail(
-                "expected imu_to_dxl firmware 1.0, little-endian model 0x4D44, ID 200",
-            ));
-        }
+        validate_identity(&identity)?;
         for &id in &ids {
             let model = bus.read(id, 3, 2)?;
             if model != [10, 31] {

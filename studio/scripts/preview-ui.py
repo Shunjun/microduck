@@ -33,6 +33,7 @@ class Device:
         self.port = "/dev/ttyS0"
         self.state = dict(
             active=False, simulated=True, calibration_required=True, calibration_error=None,
+            calibration_checkpoint=False, reference_prepared=False,
             calibration_temporary=False, mode="off", p=20, follow_output_limit=40,
             follow_soft=[False]*15, reference_ticks=None, joint_calibrated=[False]*15,
             mirrored=[False]*15, names=NAMES, reference=HOME, settings=[dict(
@@ -45,6 +46,7 @@ class Device:
                 temperature=30, current_raw=0, load_raw=0, error=None,
             ) for i, id_ in enumerate(IDS)],
             candidate=None, sampled_ms=0, error=None, saved=None, moving=False,
+            imu_calibration=dict(upright=False, forward=False, left=False, complete=False),
             imu=dict(gyro=[0, 0, 0]), imu_error=None, imu_mount=None, imu_candidate=None,
             speed_rad_s_per_unit=.01, current_ma_per_unit=1.0,
         )
@@ -67,7 +69,7 @@ class Device:
         elif op == "exit":
             s.update(active=False, mode="off")
         elif op == "reference_prepare" and self.driver != "xl330":
-            s.update(calibration_temporary=True, reference_ticks=None,
+            s.update(reference_prepared=True, calibration_checkpoint=True, calibration_temporary=True, reference_ticks=None,
                      joint_calibrated=[False]*15, mirrored=[False]*15)
             for r in s["readings"]:
                 r["ticks"] = 2048
@@ -97,10 +99,24 @@ class Device:
                 s["readings"][j]["ticks"] += shift
                 s["joint_calibrated"][j] = True
                 s["mirrored"][j] = j != i
+        elif op == "imu_pose_capture":
+            pose = body["pose"]
+            order = ["upright", "forward", "left"]
+            index = order.index(pose)
+            if not all(s["imu_calibration"][p] for p in order[:index]):
+                raise ValueError("请先完成前面的姿态校准")
+            for following in order[index + 1:]:
+                s["imu_calibration"][following] = False
+            s["imu_calibration"][pose] = True
+            s["imu_calibration"]["complete"] = pose == "left"
+            s["calibration_checkpoint"] = True
+            if pose == "left":
+                s["imu_mount"] = [1, 0, 0, 0]
         elif op == "imu_capture":
             s["imu_candidate"] = body.get("mount", [1, 0, 0, 0])
         elif op == "imu_save":
             s.update(imu_mount=s["imu_candidate"], imu_candidate=None)
+            s["imu_calibration"]["complete"] = True
         elif op == "units":
             for key in ["speed_rad_s_per_unit", "current_ma_per_unit"]:
                 s[key] = body[key]

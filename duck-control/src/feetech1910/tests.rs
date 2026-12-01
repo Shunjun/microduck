@@ -171,6 +171,146 @@ fn invalid_ids_and_identity_never_write() {
     mock.expected[1].1 = Ok(vec![vec![9, 3]]);
     assert!(FeetechBus::new(mock, vec![1], [1., 0., 0., 0.]).is_err());
 }
+
+#[test]
+fn imu_firmware_1_1_is_recognized_on_the_normal_bus() {
+    let mut mock = MockBus::identified(&[20]);
+    mock.expected[0].1 = Ok(vec![vec![1, 1, 0, 0x44, 0x4d, 200, 0, 0, 1, 0]]);
+    let bus = FeetechBus::new(mock, vec![20], [1., 0., 0., 0.]).unwrap();
+    assert!(bus.bus.expected.is_empty());
+}
+
+#[test]
+fn imu_identity_rejects_unsupported_or_malformed_devices_in_both_paths() {
+    let valid = vec![1, 1, 0, 0x44, 0x4d, 200, 0, 0, 1, 0];
+    let mut identities = Vec::new();
+    for (index, value) in [(0, 2), (1, 2), (2, 1), (3, 0x45), (4, 0x4e), (5, 201)] {
+        let mut identity = valid.clone();
+        identity[index] = value;
+        identities.push(identity);
+    }
+    identities.push(valid[..9].to_vec());
+    identities.push(valid[..6].to_vec());
+    identities.push(Vec::new());
+    let mut oversized = valid;
+    oversized.push(0);
+    identities.push(oversized);
+    for identity in identities {
+        for debug_path in [false, true] {
+            let mut mock = MockBus::default();
+            mock.push(Request::Read(200, 0, 10), Ok(vec![identity.clone()]));
+            let error = if debug_path {
+                debug::read_imu(&mut mock).unwrap_err().to_string()
+            } else {
+                FeetechBus::new(mock, vec![20], [1., 0., 0., 0.])
+                    .err()
+                    .expect("unsupported identity must be rejected")
+                    .to_string()
+            };
+            assert!(error.contains(&format!("{identity:?}")), "{error}");
+        }
+    }
+}
+
+fn imu_1_1_debug_bus(status: u8, age: u32, revision: u32) -> MockBus {
+    let mut mock = MockBus::default();
+    mock.push(
+        Request::Read(200, 0, 10),
+        Ok(vec![vec![1, 1, 0, 0x44, 0x4d, 200, 0, 0, 1, 0]]),
+    );
+    // Captured upright feedback from the user's 1.1 device, with fault injection.
+    mock.push(
+        Request::Read(200, 56, 15),
+        Ok(vec![vec![
+            0xe7, 0xff, 0x19, 0, 0x0d, 0, 0x38, 0x39, 0x6f, 0x34, 0x58, 0x34, 0x89, status, 0,
+        ]]),
+    );
+    let mut diag = vec![0; 96];
+    diag[12..16].copy_from_slice(&age.to_le_bytes());
+    diag[16..20].copy_from_slice(&4u32.to_le_bytes());
+    diag[84..88].copy_from_slice(&revision.to_le_bytes());
+    mock.push(Request::Read(200, 90, 96), Ok(vec![diag]));
+    mock
+}
+
+#[test]
+fn imu_firmware_1_1_debug_decodes_captured_pose_without_writes() {
+    let mut mock = imu_1_1_debug_bus(8, 5, 1);
+    let sample = debug::read_imu(&mut mock).unwrap();
+    assert_eq!(sample.counter, Some(137));
+    assert!((sample.quat[0] - 0.6511218568371202).abs() < 1e-10);
+    let gravity = crate::servo_debug::gravity(sample.quat);
+    assert!(gravity[1] < -0.999);
+    assert!(mock.expected.is_empty());
+}
+
+#[test]
+fn imu_firmware_1_1_still_requires_supported_fresh_diagnostics_and_healthy_flags() {
+    for (status, age, revision, expected) in [
+        (8, 5, 2, "diagnostic revision"),
+        (8, 101, 1, "expired"),
+        (2, 5, 1, "invalid fusion"),
+    ] {
+        let mut mock = imu_1_1_debug_bus(status, age, revision);
+        let error = debug::read_imu(&mut mock).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn imu_firmware_1_1_preserves_block_quaternion_and_diagnostic_guards_in_both_paths() {
+    for fault in 0..8 {
+        let mut mock = imu_1_1_debug_bus(8, 5, 1);
+        let raw = &mut mock.expected[1].1.as_mut().unwrap()[0];
+        match fault {
+            0 => raw[14] = 1,
+            1 => raw[13] = 0x10,
+            2 => raw[6..12].fill(0),
+            3 => raw[6..8].copy_from_slice(&0x7c01u16.to_le_bytes()),
+            4 => raw[6..8].copy_from_slice(&0x4000u16.to_le_bytes()),
+            5 => {
+                raw.pop();
+            }
+            _ => {}
+        }
+        let diag = &mut mock.expected[2].1.as_mut().unwrap()[0];
+        match fault {
+            6 => {
+                diag.pop();
+            }
+            7 => diag[16..20].copy_from_slice(&101u32.to_le_bytes()),
+            _ => {}
+        }
+        let mut normal = MockBus::identified(&[20]);
+        normal.expected[0].1 = Ok(mock.expected[0].1.as_ref().unwrap().clone());
+        normal.push(
+            Request::SyncRead(vec![20, 200], 56, 15),
+            Ok(vec![
+                vec![0; 15],
+                mock.expected[1].1.as_ref().unwrap()[0].clone(),
+            ]),
+        );
+        normal.push(
+            Request::Read(200, 90, 96),
+            Ok(mock.expected[2].1.as_ref().unwrap().clone()),
+        );
+        assert!(debug::read_imu(&mut mock).is_err(), "fault {fault}");
+        let mut bus = FeetechBus::new(normal, vec![20], [1., 0., 0., 0.]).unwrap();
+        assert!(bus.read().is_err(), "fault {fault}");
+        assert!(!bus.imu_ready());
+    }
+}
+
+#[test]
+fn imu_supported_versions_accept_samples_at_the_freshness_boundary() {
+    for minor in [0, 1] {
+        let mut mock = imu_1_1_debug_bus(8, 100, 1);
+        mock.expected[0].1.as_mut().unwrap()[0][1] = minor;
+        mock.expected[2].1.as_mut().unwrap()[0][16..20].copy_from_slice(&100u32.to_le_bytes());
+        assert!(debug::read_imu(&mut mock).is_ok());
+        assert!(mock.expected.is_empty());
+    }
+}
 #[test]
 fn target_packet_is_little_endian_ordered_and_atomic() {
     let ids = [3, 8];

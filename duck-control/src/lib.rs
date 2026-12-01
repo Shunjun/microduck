@@ -10,6 +10,7 @@
 pub mod fall;
 pub mod feetech1910;
 pub mod imu;
+pub mod imu_calibration;
 pub mod io;
 pub mod model;
 pub mod obs;

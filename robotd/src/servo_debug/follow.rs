@@ -314,6 +314,9 @@ mod tests {
             SafetyConfig::default(),
         );
         c.execute(&h.path, &mut io, Request::Enter).unwrap();
+        // Follow-only fixture starts with already prepared, valid simulator coordinates.
+        // Explicit preparation and its motion gate are covered by commissioning tests.
+        c.status.reference_prepared = true;
         c.execute(
             &h.path,
             &mut io,

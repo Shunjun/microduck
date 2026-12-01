@@ -10,6 +10,20 @@ struct Journal {
     original_document: Option<Vec<u8>>,
     original_output_limits: [u16; NUM_JOINTS],
     hardware_started: bool,
+    //Compatible: journals written before API 87 have no completion record.
+    #[serde(default)]
+    committed: Option<Completed>,
+}
+#[derive(Serialize, Deserialize)]
+struct Completed {
+    hardware: Snapshot,
+    document: Vec<u8>,
+}
+pub(super) fn committed(path: &Path) -> Result<bool, String> {
+    if !pending(path) {
+        return Ok(false);
+    }
+    Ok(load(path)?.committed.is_some())
 }
 pub(super) fn journal_path(path: &Path) -> PathBuf {
     path.with_extension("servo-transaction.json")
@@ -20,7 +34,7 @@ pub(super) fn recovery_required(path: &Path) -> bool {
 pub(crate) fn pending(path: &Path) -> bool {
     journal_path(path).exists()
 }
-fn atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path.parent().ok_or("path has no parent")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
@@ -58,6 +72,9 @@ fn load(path: &Path) -> Result<Journal, String> {
         return Err("recovery snapshot must contain the robot's ordered 15 joints".into());
     }
     Ok(j)
+}
+pub(super) fn original(path: &Path) -> Result<Snapshot, String> {
+    Ok(load(path)?.original)
 }
 fn clear(path: &Path) -> Result<(), String> {
     std::fs::remove_file(journal_path(path)).map_err(|e| e.to_string())?;
@@ -105,6 +122,7 @@ pub(super) fn begin<T: duck_control::RobotIo>(
             original_document,
             original_output_limits,
             hardware_started: false,
+            committed: None,
         },
     )?;
     Ok(original)
@@ -139,6 +157,9 @@ pub(super) fn commit<T: duck_control::RobotIo>(
     joints: &[JointSetting; NUM_JOINTS],
     mut doc: Value,
 ) -> Result<(), String> {
+    if committed(path)? {
+        return recover(path, io);
+    }
     let original = begin(path, io)?;
     let target = target(&original, joints)?;
     let mut journal = load(path)?;
@@ -180,10 +201,16 @@ pub(super) fn commit<T: duck_control::RobotIo>(
             .ok_or("invalid calibration document")?
             .remove(key);
     }
-    atomic_bytes(
-        path,
-        &serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?,
-    )?;
+    let document = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
+    atomic_bytes(path, &document)?;
+    // This durable marker distinguishes committed hardware/metadata from a partial write.
+    // If cleanup is interrupted, recovery retires the checkpoint without another EEPROM write.
+    journal.committed = Some(Completed {
+        hardware: target,
+        document,
+    });
+    save(path, &journal)?;
+    checkpoint::clear(path)?;
     clear(path)
 }
 fn restore_output_limits<T: duck_control::RobotIo>(
@@ -231,6 +258,15 @@ pub(super) fn recover<T: duck_control::RobotIo>(
         on: false,
     })
     .map_err(|e| e.to_string())?;
+    if let Some(done) = &journal.committed {
+        if io.calibration_snapshot().map_err(|e| e.to_string())? != done.hardware
+            || std::fs::read(path).map_err(|e| e.to_string())? != done.document
+        {
+            return Err("completed calibration differs from its recovery record".into());
+        }
+        checkpoint::clear(path)?;
+        return clear(path);
+    }
     if journal.hardware_started {
         let mut original = journal.original.clone();
         for r in &mut original.joints {
@@ -312,6 +348,39 @@ mod tests {
         FakeIo,
         safety::{Safety, SafetyConfig},
     };
+    #[test]
+    fn cleanup_failure_recovers_completed_commit_without_rolling_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.json");
+        let mut io = Safety::new(FakeIo::new(), SafetyConfig::default());
+        let original = begin(&path, &mut io).unwrap();
+        let mut joints = duck_control::servo_debug::SimDevice::default().joints;
+        for joint in &mut joints {
+            joint.direction = Some(1);
+            joint.offset_ticks = Some(100);
+            joint.min_ticks = Some(1000);
+            joint.max_ticks = Some(3000);
+        }
+        // A directory at the checkpoint path injects a cleanup failure after commit.
+        std::fs::create_dir(checkpoint::path(&path)).unwrap();
+        assert!(commit(&path, &mut io, &joints, json!({"note":"new"})).is_err());
+        assert!(committed(&path).unwrap());
+        let completed = io.calibration_snapshot().unwrap();
+        assert_ne!(completed, original);
+        let document = std::fs::read(&path).unwrap();
+        std::fs::remove_dir(checkpoint::path(&path)).unwrap();
+        recover(&path, &mut io).unwrap();
+        assert!(!pending(&path));
+        assert!(!checkpoint::pending(&path));
+        assert_eq!(io.calibration_snapshot().unwrap(), completed);
+        assert_eq!(std::fs::read(&path).unwrap(), document);
+        assert!(
+            io.servo_debug(&DeviceOp::Read)
+                .unwrap()
+                .iter()
+                .all(|r| r.torque == Some(false))
+        );
+    }
     #[test]
     fn journal_precedes_persistence_and_host_retains_no_encoder_calibration() {
         let d = tempfile::tempdir().unwrap();

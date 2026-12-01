@@ -16,11 +16,13 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
+pub(crate) mod checkpoint;
 mod commissioning;
 mod draft;
 mod encoder_fault;
 mod follow;
 pub(crate) mod hardware_zero;
+mod imu_flow;
 pub(crate) mod transaction;
 
 // Output drive ceiling, not 25% of a measured shaft torque. SRAM only.
@@ -31,6 +33,9 @@ type Reply = Result<Status, String>;
 // Fixed-size commissioning data avoids a second allocation in the bounded request queue.
 #[allow(clippy::large_enum_variant)]
 pub enum Request {
+    ImuPoseCapture {
+        pose: duck_control::imu_calibration::MountPose,
+    },
     ImuCapture {
         mount: Option<[f64; 4]>,
     },
@@ -101,6 +106,8 @@ pub enum Mode {
 #[derive(Clone, Serialize)]
 pub struct Status {
     pub calibration_temporary: bool,
+    pub calibration_checkpoint: bool,
+    pub reference_prepared: bool,
     pub calibration_required: bool,
     pub calibration_error: Option<String>,
     pub speed_rad_s_per_unit: Option<f64>,
@@ -109,6 +116,7 @@ pub struct Status {
     pub imu_error: Option<String>,
     pub imu_mount: Option<[f64; 4]>,
     pub imu_candidate: Option<[f64; 4]>,
+    pub imu_calibration: imu_flow::Progress,
     pub active: bool,
     pub simulated: bool,
     pub mode: Mode,
@@ -146,18 +154,28 @@ pub struct Hub {
 }
 impl Status {
     fn from_profile(path: &Path, simulated: bool, bootstrap: bool) -> Self {
-        let document = std::fs::read(path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .unwrap_or(Value::Null);
-        let calibration_error = bootstrap
-            .then(|| {
-                crate::hardware::validate_for_finish(path)
-                    .err()
-                    .map(|e| e.to_string())
-            })
-            .flatten();
-        let settings = load_settings(path).unwrap_or_else(|_| {
+        let saved_progress = checkpoint::load(path);
+        let checkpoint_error = saved_progress.as_ref().err().cloned();
+        let saved_progress = saved_progress.ok().flatten();
+        let document = saved_progress
+            .as_ref()
+            .map(|c| c.document.clone())
+            .unwrap_or_else(|| {
+                std::fs::read(path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .unwrap_or(Value::Null)
+            });
+        let calibration_error = checkpoint_error.or_else(|| {
+            bootstrap
+                .then(|| {
+                    crate::hardware::validate_for_finish(path)
+                        .err()
+                        .map(|e| e.to_string())
+                })
+                .flatten()
+        });
+        let settings = checkpoint::settings(&document).unwrap_or_else(|_| {
             if simulated && !bootstrap {
                 duck_control::servo_debug::SimDevice::default().joints
             } else {
@@ -165,7 +183,9 @@ impl Status {
             }
         });
         Self {
-            calibration_temporary: false,
+            calibration_temporary: saved_progress.is_some(),
+            calibration_checkpoint: saved_progress.is_some(),
+            reference_prepared: false,
             calibration_required: bootstrap,
             calibration_error,
             speed_rad_s_per_unit: document["speed_rad_s_per_unit"].as_f64(),
@@ -174,6 +194,7 @@ impl Status {
             imu_error: None,
             imu_mount: serde_json::from_value(document["imu_mount"].clone()).ok(),
             imu_candidate: None,
+            imu_calibration: imu_flow::Progress::from_document(&document),
             active: false,
             simulated,
             mode: Mode::Off,
@@ -283,6 +304,7 @@ impl Hub {
             .map_err(|_| "control thread stopped".to_owned())?
     }
 }
+#[cfg(test)]
 fn load_settings(path: &Path) -> Result<[JointSetting; NUM_JOINTS], String> {
     let v = crate::hardware::calibration_fields(path).map_err(|e| e.to_string())?;
     let joints: [JointSetting; NUM_JOINTS] =
@@ -511,10 +533,17 @@ impl Controller {
             && Instant::now() < pending.until
         {
             let finish = matches!(pending.request, Request::Finish);
-            let reference_capture = matches!(pending.request, Request::ReferenceCapture);
+            let reference_capture = matches!(
+                pending.request,
+                Request::ReferenceCapture
+                    | Request::ImuPoseCapture { .. }
+                    | Request::ImuCapture { .. }
+                    | Request::ImuSave
+            );
             let persist = matches!(
                 pending.request,
                 Request::Save
+                    | Request::ImuPoseCapture { .. }
                     | Request::SetZero { .. }
                     | Request::Units { .. }
                     | Request::ImuSave
@@ -551,7 +580,12 @@ impl Controller {
                 let reason = result.unwrap_err();
                 result = Err(self.motion_failed(io, reason));
             }
-            if result.is_ok() && finish {
+            // A completed commit may be recovered by Enter/Exit after interrupted cleanup.
+            // Keep its debug IO while active; switch back to normal IO when it is released.
+            let recovered_completion = !self.status.active
+                && !self.status.calibration_required
+                && hub.bootstrap.load(Ordering::Acquire);
+            if result.is_ok() && (finish || recovered_completion) {
                 hub.request_reopen();
                 hub.bootstrap.store(false, Ordering::Release);
                 self.status.calibration_required = false;
@@ -708,7 +742,7 @@ impl Controller {
                 self.status = Status::from_profile(
                     path,
                     self.status.simulated,
-                    self.status.calibration_required,
+                    !crate::hardware::initialized(path),
                 );
             }
             self.target = None;
@@ -723,7 +757,7 @@ impl Controller {
                     on: false,
                 },
             )?;
-            if self.draft.is_none() {
+            if self.draft.is_none() && !self.resume_checkpoint(path, io)? {
                 let doc = self.document(path)?;
                 if doc["servo_calibration_storage"] == "device-v1"
                     && !self.status.calibration_required
@@ -829,6 +863,7 @@ impl Controller {
             return Err("XL330 uses fixed zero; skip zero calibration".into());
         }
         match r {
+            Request::ImuPoseCapture { pose } => self.capture_imu_pose(path, io, pose)?,
             Request::SimulatePosition { id, ticks } => {
                 if !self.status.simulated {
                     return Err("manual simulation is available only with --fake".into());
@@ -888,6 +923,9 @@ impl Controller {
                 self.status.saved = self.draft.is_none().then(|| path.display().to_string());
             }
             Request::Finish => {
+                if self.status.imu_calibration.unfinished() {
+                    return Err("complete all IMU pose captures or calibrate the saved installation before finishing".into());
+                }
                 self.validate_current(path)?;
                 if self.status.candidate.is_some()
                     || self.status.imu_candidate.is_some()
@@ -912,6 +950,7 @@ impl Controller {
                 self.saved_settings = Some(self.status.settings);
                 self.draft = None;
                 self.status.calibration_temporary = false;
+                self.status.calibration_checkpoint = false;
                 self.status.active = false;
                 self.status.mode = Mode::Off;
             }
@@ -962,9 +1001,15 @@ impl Controller {
                     .ok_or("capture body IMU calibration first")?;
                 let mut v = self.document(path)?;
                 v["imu_mount"] = json!(mount);
+                v["commissioning_imu_complete"] = json!(true);
+                v.as_object_mut()
+                    .ok_or("invalid calibration document")?
+                    .remove("commissioning_imu_samples");
+                let imu_progress = imu_flow::Progress::from_document(&v);
                 self.store_document(path, v, self.status.calibration_required)?;
                 io.debug_set_imu_mount(mount).map_err(|e| e.to_string())?;
                 self.status.imu_mount = Some(mount);
+                self.status.imu_calibration = imu_progress;
                 self.status.imu_candidate = None;
                 self.status.saved = self.draft.is_none().then(|| path.display().to_string());
             }
@@ -1051,6 +1096,13 @@ impl Controller {
                 self.target = None;
             }
             Request::Mode { mode, p } => {
+                if mode != Mode::Off
+                    && self.status.calibration_required
+                    && self.status.reference_ticks.is_none()
+                    && !self.status.reference_prepared
+                {
+                    return Err("click Start Calibration before enabling hold or follow".into());
+                }
                 if p == 255 {
                     return Err("P must be 0..254".into());
                 }

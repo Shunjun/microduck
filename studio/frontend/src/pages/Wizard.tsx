@@ -22,7 +22,7 @@ import { useDebug, type DebugSession } from '@/lib/session'
 import { robot } from '@/lib/api'
 import type { Hardware } from '@/lib/model'
 import { JointGuide, ReferenceCapture } from '@/components/CommissioningSteps'
-import { guidedJointsReady, servoResponseCount, saveAndVerifyPort, startReferenceStep, resumeCalibrationStep } from '@/lib/commissioning'
+import { guidedJointsReady, servoResponseCount, saveAndVerifyPort, startZeroCalibration, verifySerialStep, resumeCalibrationStep } from '@/lib/commissioning'
 
 const steps = ['串口验证', '标准零点', '方向与限位', '身体 IMU', '检查并完成']
 const serialKey = (info: Hardware | null) => info ? JSON.stringify([info.configured_driver, info.configured_port, info.active_driver, info.effective_port]) : ''
@@ -96,11 +96,12 @@ export function Wizard({ info, refresh, done }: WizardProps) {
   const [verifying, setVerifying] = useState(false)
   const hardware = useRef<SettingsSectionHandle>(null)
   const [imuSaved, setImuSaved] = useState(false)
+  const [zeroStarted, setZeroStarted] = useState(false)
   const [finishing, setFinishing] = useState(false)
   const autoProbed = useRef('')
   const initialStepLoaded = useRef(false)
   const [finishError, setFinishError] = useState('')
-  useEffect(() => { setStep(0) }, [info?.effective_port, info?.active_driver])
+  useEffect(() => { setStep(0); initialStepLoaded.current = false; setZeroStarted(false) }, [info?.effective_port, info?.active_driver])
   const xl330 = info?.active_driver === 'xl330'
   const count = servoResponseCount(state)
   const verified = !hardwarePending && verifiedFor === serialKey(info) && verifiedAt > 0 && count > 0
@@ -109,11 +110,11 @@ export function Wizard({ info, refresh, done }: WizardProps) {
   const allowed = [serialReady && verified, xl330 || !!state?.reference_ticks,
     guidedJointsReady(state) && !!state && reusablePose(state), imuSaved && !!state && reusableImu(state)]
   useEffect(() => {
-    if (!state || !info || info.bus_status === 'reconfiguring' || initialStepLoaded.current) return
+    if (!state || !info || !verified || info.bus_status === 'reconfiguring' || initialStepLoaded.current) return
     initialStepLoaded.current = true
-    const resumed = resumeCalibrationStep(state)
+    const resumed = resumeCalibrationStep(state, verified, xl330)
     if (resumed) { setStep(resumed); setImuSaved(reusableImu(state)) }
-  }, [state, info])
+  }, [state, info, verified, xl330])
   useEffect(() => {
     if (hardwarePending) { autoProbed.current = ''; return }
     if (!info || !canStartServoCheck(info) || busy || verifying) return
@@ -145,26 +146,16 @@ export function Wizard({ info, refresh, done }: WizardProps) {
   }
   async function next() {
     if (step === 0) {
-      const resumed = resumeCalibrationStep(state)
-      if (!resumed && !(await confirm(xl330 ? '进入方向与限位设置？' : '进入摆姿标定？', xl330 ? 'XL330 沿用预设零位。请扶稳鸭子，进入调试后确认安装方向和安全行程。' : '请先扶稳鸭子。新建标定会重置全部临时中位和本轮关节进度，完成前不写配置。'))) return
       await act(async () => {
-        const checked = await run('probe')
-        if (!servoResponseCount(checked)) throw Error('当前串口没有读到有效舵机，请检查连接')
-        const current = resumeCalibrationStep(checked)
-        if (current) { setStep(current); setImuSaved(reusableImu(checked)); return }
-        if (xl330) {
-          if (!checked.active) await run('enter')
-          setStep(1)
-          return
-        }
-        await startReferenceStep({
-          enter: checked.active ? undefined : () => run('enter'),
-          prepare: () => run('reference_prepare'),
-          follow: () => run('mode', { mode: 'follow', p: checked.p }),
-          advance: () => setStep(1),
-        })
+        const { state: checked, step: resumed } = await verifySerialStep(run, xl330)
+        initialStepLoaded.current = true
+        setStep(resumed)
+        setImuSaved(reusableImu(checked))
       })
     } else setStep(i => i + 1)
+  }
+  async function startZero() {
+    if (await act(() => startZeroCalibration(run, state))) setZeroStarted(true)
   }
   async function finish() {
     if (!(await confirm('完成设备标定？', 'robotd 将卸力，把零位偏移与限位写入舵机并逐颗回读验证。验证完成后保存初始化状态，再重新打开总线；运动需要另行启用。'))) return
@@ -178,10 +169,10 @@ export function Wizard({ info, refresh, done }: WizardProps) {
     <ol aria-label="标定步骤" className="flex flex-wrap gap-2">{steps.map((name, i) => <li key={name} aria-current={i === step ? 'step' : undefined}>
       <Badge variant={i === step ? 'default' : 'outline'}>{i + 1} · {name}</Badge>
     </li>)}</ol>
-    {step > 0 && <DebugToolbar session={session} commissioning driver={info?.active_driver} started={() => { setStep(1); setImuSaved(false) }} />}
+    {step > 0 && (step !== 1 || zeroStarted || xl330 || state?.active) && <DebugToolbar session={session} commissioning driver={info?.active_driver} />}
     <DebugNotices session={session} />
-    {step > 0 && state && !state.active && <p role="status" className="text-sm text-muted-foreground">请先开启调试模式，下方标定功能当前不可用。</p>}
-    <fieldset disabled={step > 0 && (!state?.active || busy)} inert={step > 0 && !state?.active || undefined} className="flex min-w-0 flex-col gap-5 disabled:opacity-60">
+    {step > 1 && state && !state.active && <p role="status" className="text-sm text-muted-foreground">请先开启调试模式，下方标定功能当前不可用。</p>}
+    <fieldset disabled={step > 1 && (!state?.active || busy)} inert={step > 1 && !state?.active || undefined} className="flex min-w-0 flex-col gap-5 disabled:opacity-60">
     {step === 0 && <>
       {info ? <fieldset disabled={verifying || busy} className="min-w-0">
         <HardwareForm key={info.configured_driver + info.configured_port} info={info} refresh={refresh}
@@ -193,7 +184,7 @@ export function Wizard({ info, refresh, done }: WizardProps) {
         </HardwareForm>
       </fieldset> : <p>等待读取串口配置…</p>}
     </>}
-    {step === 1 && <ReferenceCapture session={session} driver={info?.active_driver} />}
+    {step === 1 && <ReferenceCapture session={session} driver={info?.active_driver} started={zeroStarted && !!state?.active} start={() => void startZero()} />}
     {step === 2 && <>
       <JointGuide session={session} driver={info?.active_driver} />
       <p className="text-sm text-muted-foreground">已暂存 {state?.joint_calibrated.filter(Boolean).length ?? 0} / 15 个关节（包括镜像项）。</p>
@@ -213,9 +204,9 @@ export function Wizard({ info, refresh, done }: WizardProps) {
     <div className="flex items-center justify-between gap-3">
       <Button variant="outline" disabled={step === 0 || busy || finishing} onClick={() => setStep(i => i - 1)}><ArrowLeft data-icon="inline-start" />上一步</Button>
       {state?.active && <Button variant="ghost" disabled={busy || finishing} onClick={async () => {
-        if (!(await confirm('取消本轮标定？', '请先扶稳鸭子。关节会卸力并恢复进入前的偏移，本轮暂存修改将丢弃，原配置文件不变。'))) return
-        await act(async () => { await run('exit'); setStep(0); setImuSaved(false); setVerifiedAt(0) }, '本轮标定已取消，原配置未改动')
-      }}>取消本轮标定</Button>}
+        if (!(await confirm('退出标定调试？', '请先扶稳鸭子。关节会卸力并恢复进入前的偏移，已保存的标定进度保留，下次可以继续。'))) return
+        await act(async () => { await run('exit'); setStep(0); setZeroStarted(false) }, '已退出调试，标定进度已保留')
+      }}>退出标定调试</Button>}
       {step < 4 ? <Button disabled={!allowed[step] || busy || (step > 0 && !state?.active)} onClick={next}>下一步<ArrowRight data-icon="inline-end" /></Button>
         : <Button disabled={busy || finishing || !serialReady || !state?.active || problems.length > 0} onClick={finish}>完成标定</Button>}
     </div>

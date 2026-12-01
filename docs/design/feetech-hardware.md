@@ -1,9 +1,9 @@
-# 飞特 HD1910 与 IMU firmware-1.0.0
+# 飞特 HD1910 与 IMU firmware 1.0/1.1
 
 本页负责飞特硬件后端。两套实机驱动各自提供独立模块入口：
 
 - `duck-control/src/xl330/mod.rs` → `duck_control::xl330::DynamixelIo`，原版 XL330。
-- `duck-control/src/feetech1910/mod.rs` → `duck_control::feetech1910::FeetechIo`，飞特 HD1910；同目录 `imu.rs` 对接 IMU firmware-1.0.0。
+- `duck-control/src/feetech1910/mod.rs` → `duck_control::feetech1910::FeetechIo`，飞特 HD1910；同目录 `imu.rs` 对接 IMU firmware 1.0/1.1。
 
 完整文件职责与依赖见[驱动文件关系](hardware-drivers.md)。
 
@@ -61,7 +61,7 @@ IMU 参考
 
 | IMU 地址 | 本版本含义 |
 | --- | --- |
-| 0..1 | 固件版本 1、0 |
+| 0..1 | 主版本 1，次版本 0 或 1 |
 | 2 | 小端标志 0 |
 | 3..4 | 型号 0x4D44，小端 |
 | 5 | ID 200 |
@@ -74,6 +74,8 @@ IMU 参考
 | 81..84 | 完整采样计数（此驱动使用快读块的低 8 位） |
 | 85 | RAM 标记（此驱动不写） |
 | 90..185 | 24 个 u32 小端诊断字；174..177 为诊断布局版本 1 |
+
+固件 1.1 使用实机身份、姿态和诊断抓包验证。只接受明确的 1.0/1.1，仍要求小端、型号 0x4D44、ID 200、诊断 revision=1、100ms 时效及有效状态位/四元数。未知版本不放行。自动姿态标定见 [Servo Studio](servo-studio.md#标定)。
 
 不采用旧版地址 124 的 IMU 数据布局，也不采用 Dynamixel 2.0 的 CRC/fast sync read。
 
