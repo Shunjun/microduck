@@ -59,7 +59,7 @@ async function start(extra = []) {
     catch { connection.destroy(); return false; }
   }, 'fake IPC socket never appeared');
   socket.on('data', data);
-  await call('hello', { api_version: 85, client: 'studio-commissioning-test' });
+  await call('hello', { api_version: 86, client: 'studio-commissioning-test' });
 }
 function ctl(args) {
   const r = spawnSync(fileURLToPath(new URL('../../target/debug/robotctl', import.meta.url)), ['--robot-socket', socketPath, ...args], { encoding:'utf8', timeout:15000 });

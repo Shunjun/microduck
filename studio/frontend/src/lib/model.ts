@@ -85,6 +85,7 @@ export interface Health {
 export interface Manifest {
   name: string
   description?: string
+  entry_pose?: string
   kind: string
   duration_s?: number | null
   slot?: string

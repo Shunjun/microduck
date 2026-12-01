@@ -1,4 +1,4 @@
-import { skillEntries } from '@/lib/skills'
+import { skillEntries, skillRegistration } from '@/lib/skills'
 import { useEffect, useRef, useState } from 'react'
 import { Plus, RefreshCw, Star } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -357,16 +357,7 @@ export function Actions() {
       if (
         await act(
           () =>
-            robot.request('robot.setSkill', {
-              name: m.name,
-              path: entry.path,
-              duration: m.duration_s,
-              command: [0, 0, 0],
-              unwind: m.command.idle,
-              unwind_s: m.unwind_s,
-              chain: m.chain,
-              action_scale: m.action_scale,
-            }),
+            robot.request('robot.setSkill', skillRegistration(entry)),
           '注册请求已完成，请核对运行端动作',
         )
       )
