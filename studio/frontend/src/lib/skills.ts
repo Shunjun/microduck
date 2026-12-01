@@ -1,4 +1,21 @@
-import type { Skills } from './model'
+import type { Entry, Skills } from './model'
+
+export function skillRegistration(entry: Entry) {
+  const m = entry.manifest
+  //Compatible: match upstream EntryPose::from_manifest, including legacy defaults.
+  const pose = m.entry_pose?.trim().toLowerCase()
+  return {
+    name: m.name,
+    path: entry.path,
+    duration: m.duration_s,
+    command: [0, 0, 0],
+    unwind: m.command.idle,
+    unwind_s: m.unwind_s,
+    chain: m.chain,
+    action_scale: m.action_scale,
+    entry_pose: pose === 'seated' || pose === 'sitting' ? 'seated' : 'standing',
+  }
+}
 
 export function skillEntries(result: Skills): Skills['skills'] {
   // robot.skills deliberately omits built_in when that list is empty.
