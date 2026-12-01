@@ -41,6 +41,7 @@ use crate::model::{JOINT_NAMES, NUM_JOINTS};
 use crate::sflp::SflpDecoder;
 
 pub struct DynamixelIo {
+    pub(super) calibration: [crate::servo_debug::JointSetting; NUM_JOINTS],
     pub(super) controller: Xl330Controller,
     /// Kept so the port can be reopened at the factory baud rate: `rustypot` owns the serial
     /// handle outright and offers no way to change its speed in place.
@@ -74,6 +75,7 @@ impl DynamixelIo {
         ids.extend_from_slice(&JOINT_IDS);
 
         Ok(Self {
+            calibration: super::debug::default_settings(),
             controller,
             port: port.to_owned(),
             ids,
@@ -261,6 +263,7 @@ impl DynamixelIo {
                 fixed += 1;
             }
         }
+        self.refresh_hardware_limits(id)?;
         Ok(fixed)
     }
 
@@ -448,7 +451,9 @@ impl DynamixelIo {
             });
         }
         let mut out = [0.0; NUM_JOINTS];
-        out.copy_from_slice(&values);
+        for (i, value) in values.into_iter().enumerate() {
+            out[i] = value * f64::from(self.calibration[i].direction.unwrap_or(1));
+        }
         Ok(out)
     }
 

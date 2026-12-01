@@ -29,6 +29,9 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import numpy as np
+import hashlib
+import zlib
+import json
 
 FORMAT_VERSION = 1
 
@@ -147,6 +150,7 @@ def main() -> None:
     parser.add_argument("mjcf", type=Path)
     parser.add_argument("--detail", choices=("terminal", "full"), default="terminal")
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--metadata-out", type=Path, help="Optional body/part names for local visual editors")
     args = parser.parse_args()
     mjcf_path = args.mjcf.expanduser()
     root = ET.parse(mjcf_path).getroot()
@@ -186,6 +190,7 @@ def main() -> None:
         joint = body.find("joint")
         bodies.append(
             {
+                "name": body.get("name"),
                 "parent": parent,
                 "pos": parse_floats(body.get("pos"), "0 0 0"),
                 "quat": parse_floats(body.get("quat"), "1 0 0 0"),
@@ -201,6 +206,7 @@ def main() -> None:
                 continue
             parts.append(
                 {
+                    "name": name,
                     "body": index,
                     "mesh": mesh_index(name),
                     "rgb": RECOLOR.get(name, materials[geom.get("material")]),
@@ -236,6 +242,17 @@ def main() -> None:
     dest = dest.expanduser()
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(out)
+    # //Compatible: the optional sidecar does not change the existing DUCK v1 binary.
+    if args.metadata_out:
+        args.metadata_out.parent.mkdir(parents=True, exist_ok=True)
+        args.metadata_out.write_text(json.dumps({
+            "binary_sha256": hashlib.sha256(out).hexdigest(),
+            "binary_crc32": f"{zlib.crc32(out):08x}",
+            "source": mjcf_path.name,
+            "meshes": list(meshes),
+            "bodies": [b["name"] for b in bodies],
+            "parts": [p["name"] for p in parts],
+        }, indent=2) + "\n")
 
     drawn = sum(len(meshes[list(meshes)[p["mesh"]]][1]) for p in parts)
     print(f"{dest}: {len(out) / 1024:.0f} KB")

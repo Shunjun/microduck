@@ -33,7 +33,9 @@ pub fn center(mut setting: JointSetting, current_offset: i32) -> Result<(JointSe
 }
 
 pub fn read_offset<B: RegisterBus>(bus: &mut B, id: u8) -> Result<i32> {
-    let data = bus.read(id, 31, 2)?;
+    decode_offset(&bus.read(id, 31, 2)?)
+}
+pub(super) fn decode_offset(data: &[u8]) -> Result<i32> {
     let raw = u16::from_le_bytes(data.try_into().map_err(|_| error("short offset read"))?);
     let value = if raw & 0x8000 != 0 {
         -i32::from(raw & 0x7fff)
@@ -115,11 +117,27 @@ pub fn apply<B: RegisterBus>(bus: &mut B, offsets: &[(u8, i32)]) -> Result<()> {
                 verify(bus, id, 31, &encoded)?;
             }
             // A stale historical goal must never become live in the new coordinate system.
-            let current = bus.read(id, 56, 2)?;
-            if current.len() != 2 {
-                return Err(error("short position read during offset application"));
+            let mut current = read_position(bus, id)?;
+            if !(0..=4095).contains(&current) {
+                //Compatible: register 31 changes retain full-angle turn tracking.
+                // Mode 0/4 goals clamp to 4095/0: never copy multi-turn feedback
+                // into a live position goal. Clear turns only under verified zero output.
+                let before = current;
+                verify(bus, id, 40, &[0])?;
+                verify(bus, id, 48, &[0, 0])?;
+                bus.reset_turns(id)?;
+                current = read_position(bus, id)?;
+                verify(bus, id, 40, &[0])?;
+                verify(bus, id, 48, &[0, 0])?;
+                if read_offset(bus, id)? != offset || !(0..=4095).contains(&current) {
+                    return Err(error(format!(
+                        "servo {id}: clearing turns failed: {before} -> {current}"
+                    )));
+                }
+                tracing::info!(target: "servo_debug_diagnostic", id, before_ticks = before,
+                    after_ticks = current, offset, "Cleared volatile servo turn tracking while unloaded");
             }
-            bus.sync_write(&[id], 42, &[current])?;
+            bus.sync_write(&[id], 42, &[(current as u16).to_le_bytes().to_vec()])?;
             bus.sync_write(&[id], 40, &[vec![0]])?;
             verify(bus, id, 40, &[0])?;
         }
@@ -139,6 +157,14 @@ pub fn apply<B: RegisterBus>(bus: &mut B, offsets: &[(u8, i32)]) -> Result<()> {
     }
     result
 }
+fn read_position<B: RegisterBus>(bus: &mut B, id: u8) -> Result<i32> {
+    let raw: [u8; 2] = bus
+        .read(id, 56, 2)?
+        .try_into()
+        .map_err(|_| error("short position read during offset application"))?;
+    Ok(super::feedback::signed_magnitude(u16::from_le_bytes(raw)))
+}
+
 /// Last-resort startup cleanup: never write servo registers to an unidentified device.
 pub fn unload_identified<B: RegisterBus>(bus: &mut B, ids: &[u8]) {
     let identified: Vec<_> = ids
@@ -237,6 +263,8 @@ mod application_tests {
         memory: [u8; 76],
         writes: Vec<u8>,
         bad_offset: bool,
+        reset_position: Option<i32>,
+        resets: usize,
     }
     impl Bus {
         fn new() -> Self {
@@ -250,10 +278,23 @@ mod application_tests {
                 memory,
                 writes: vec![],
                 bad_offset: false,
+                reset_position: None,
+                resets: 0,
             }
         }
     }
     impl RegisterBus for Bus {
+        fn reset_turns(&mut self, _: u8) -> Result<()> {
+            assert_eq!(self.memory[40], 0);
+            assert_eq!(&self.memory[48..50], &[0, 0]);
+            self.resets += 1;
+            let position = self
+                .reset_position
+                .ok_or_else(|| error("reset not supported"))?;
+            let raw = super::super::feedback::encode_position(position)?;
+            self.memory[56..58].copy_from_slice(&raw.to_le_bytes());
+            Ok(())
+        }
         fn read(&mut self, _: u8, address: u8, length: u8) -> Result<Vec<u8>> {
             Ok(self.memory[usize::from(address)..usize::from(address + length)].to_vec())
         }
@@ -294,6 +335,59 @@ mod application_tests {
         );
         assert_eq!(&bus.memory[42..44], &bus.memory[56..58]);
     }
+    #[test]
+    fn multiturn_feedback_is_rebased_before_seeding_goal_and_replay_is_stable() {
+        for ticks in [10240, -6144] {
+            let mut bus = Bus::new();
+            bus.memory[31..33].copy_from_slice(&47u16.to_le_bytes());
+            bus.memory[56..58].copy_from_slice(
+                &super::super::feedback::encode_position(ticks)
+                    .unwrap()
+                    .to_le_bytes(),
+            );
+            bus.reset_position = Some(2048);
+            apply(&mut bus, &[(34, 47)]).unwrap();
+            assert_eq!(read_offset(&mut bus, 34).unwrap(), 47);
+            assert_eq!(&bus.memory[42..44], &2048u16.to_le_bytes());
+            assert_eq!(bus.memory[40], 0);
+            assert_eq!(&bus.memory[48..50], &1000u16.to_le_bytes());
+            assert_eq!(bus.resets, 1);
+            apply(&mut bus, &[(34, 47)]).unwrap();
+            assert_eq!(
+                bus.resets, 1,
+                "replay does not add another coordinate shift"
+            );
+        }
+    }
+
+    #[test]
+    fn reset_ack_without_recovered_coordinate_still_leaves_output_zero() {
+        let mut bus = Bus::new();
+        bus.memory[56..58].copy_from_slice(&10240u16.to_le_bytes());
+        bus.reset_position = Some(10240);
+        assert!(apply(&mut bus, &[(34, 0)]).is_err());
+        assert_eq!(&bus.memory[48..50], &[0, 0]);
+        assert_eq!(bus.memory[40], 0);
+        assert!(!bus.writes.contains(&42));
+    }
+
+    #[test]
+    fn unrecoverable_multiturn_feedback_never_restores_output_or_writes_invalid_goal() {
+        for ticks in [10240, -6144] {
+            let mut bus = Bus::new();
+            let raw = super::super::feedback::encode_position(ticks).unwrap();
+            bus.memory[56..58].copy_from_slice(&raw.to_le_bytes());
+            let result = apply(&mut bus, &[(34, 0)]);
+            assert!(
+                result.is_err(),
+                "unrecoverable multi-turn coordinate must refuse motion"
+            );
+            assert_eq!(bus.memory[40], 0);
+            assert_eq!(&bus.memory[48..50], &[0, 0]);
+            assert!(!bus.writes.contains(&42));
+        }
+    }
+
     #[test]
     fn failed_offset_readback_leaves_output_zero_and_torque_off() {
         let mut bus = Bus::new();

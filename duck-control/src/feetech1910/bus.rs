@@ -13,10 +13,31 @@ use std::time::Duration;
 
 /// Transport boundary for packet tests without opening a serial port.
 pub trait RegisterBus {
+    /// Clear volatile turn tracking only; never reset EEPROM or enable torque.
+    fn reset_turns(&mut self, _id: u8) -> Result<()> {
+        Err(fail("transport does not support clearing turn tracking"))
+    }
     fn read(&mut self, id: u8, address: u8, length: u8) -> Result<Vec<u8>>;
     /// Must preserve request order and reject device status errors.
     fn sync_read(&mut self, ids: &[u8], address: u8, length: u8) -> Result<Vec<Vec<u8>>>;
     fn sync_write(&mut self, ids: &[u8], address: u8, data: &[Vec<u8>]) -> Result<()>;
+}
+
+fn reset_turns_packet(id: u8) -> [u8; 6] {
+    [
+        0xff,
+        0xff,
+        id,
+        2,
+        0x0a,
+        !(id.wrapping_add(2).wrapping_add(0x0a)),
+    ]
+}
+
+#[cfg(test)]
+#[test]
+fn reset_turns_uses_only_the_documented_0a_instruction() {
+    assert_eq!(reset_turns_packet(33), [255, 255, 33, 2, 10, 210]);
 }
 
 pub struct SerialBus {
@@ -43,6 +64,21 @@ impl SerialBus {
     }
 }
 impl RegisterBus for SerialBus {
+    fn reset_turns(&mut self, id: u8) -> Result<()> {
+        //Compatible: FT-SCS 0x0A clears full-angle tracking; 0x06 is NOT this command.
+        self.port
+            .clear(serialport::ClearBuffer::Input)
+            .map_err(|e| fail(e.to_string()))?;
+        self.port
+            .write_all(&reset_turns_packet(id))
+            .map_err(|e| fail(e.to_string()))?;
+        self.port.flush().map_err(|e| fail(e.to_string()))?;
+        // Drain an optional ACK. The caller verifies position, offset and all-off.
+        std::thread::sleep(Duration::from_millis(150));
+        self.port
+            .clear(serialport::ClearBuffer::Input)
+            .map_err(|e| fail(e.to_string()))
+    }
     fn read(&mut self, id: u8, address: u8, length: u8) -> Result<Vec<u8>> {
         let (bytes, status) = self
             .protocol

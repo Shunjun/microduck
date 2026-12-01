@@ -195,9 +195,11 @@ function Studio() {
     </div>
   )
 }
-robot.connect()
-createRoot(document.getElementById('root')!).render(
-  <FeedbackProvider>
-    <Studio />
-  </FeedbackProvider>,
-)
+if (location.pathname === '/mouth-axis' || new URLSearchParams(location.search).get('tool') === 'mouth-axis') {
+  void import('@/pages/MouthAxis').then(({ MouthAxis }) => createRoot(document.getElementById('root')!).render(
+    <FeedbackProvider><MouthAxis /></FeedbackProvider>,
+  ))
+} else {
+  robot.connect()
+  createRoot(document.getElementById('root')!).render(<FeedbackProvider><Studio /></FeedbackProvider>)
+}

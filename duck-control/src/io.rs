@@ -59,6 +59,9 @@ pub enum IoError {
     },
     #[error("bus transaction failed: {0}")]
     Bus(String),
+    /// The bus answered, but its calibration cannot be used for normal control.
+    #[error("invalid servo calibration: {0}")]
+    Calibration(String),
     /// A `sync_read` that returns the wrong number of blocks, or a block of the wrong
     /// length, means a device did not answer. Reported rather than papered over: a
     /// silently short read would leave stale values in half the joint array.
@@ -113,6 +116,19 @@ pub struct ImuStale {
 }
 
 pub trait RobotIo {
+    /// Read actual servo registers without replaying a host calibration.
+    fn calibration_snapshot(&mut self) -> Result<crate::servo_calibration::Snapshot> {
+        Err(IoError::Calibration(
+            "persistent servo calibration unsupported by this backend".into(),
+        ))
+    }
+    /// Write and verify a complete identity-bound snapshot while unloaded.
+    fn calibration_apply(&mut self, _snapshot: &crate::servo_calibration::Snapshot) -> Result<()> {
+        Err(IoError::Calibration(
+            "persistent servo calibration unsupported by this backend".into(),
+        ))
+    }
+
     /// Manual encoder injection for fake UI tests. Physical backends never implement this.
     fn simulate_servo_position(&mut self, _id: u8, _ticks: i32) -> Result<()> {
         Err(IoError::Bus(
@@ -290,6 +306,9 @@ pub struct ServoIdentity {
 /// written, so a loop driving it behaves like a servo that tracks perfectly.
 pub struct FakeIo {
     pub debug_device: crate::servo_debug::SimDevice,
+    servo_driver: crate::servo_calibration::Driver,
+    /// EEPROM limits are independent of the current software commissioning draft.
+    persistent_limits: [(i32, i32); NUM_JOINTS],
     sensors: Sensors,
     /// Set to make the next [`RobotIo::read`] fail, then cleared. For exercising the
     /// loop's error path without a flaky bus.
@@ -350,6 +369,8 @@ impl FakeIo {
     pub fn new() -> Self {
         Self {
             debug_device: crate::servo_debug::SimDevice::default(),
+            servo_driver: crate::servo_calibration::Driver::Feetech1910,
+            persistent_limits: [(0, 4095); NUM_JOINTS],
             sensors: Sensors::default(),
             fail_next_read: false,
             fail_reads: 0,
@@ -375,6 +396,30 @@ impl FakeIo {
             impact_guard: None,
             impact_guard_reads: 0,
         }
+    }
+
+    /// Select simulated hardware without changing the logical pose or measured encoder pose.
+    pub fn with_servo_driver(mut self, driver: crate::servo_calibration::Driver) -> Self {
+        self.servo_driver = driver;
+        for (joint, reading) in self
+            .debug_device
+            .joints
+            .iter_mut()
+            .zip(&mut self.debug_device.readings)
+        {
+            let offset = match driver {
+                crate::servo_calibration::Driver::Feetech1910 => 0,
+                crate::servo_calibration::Driver::Xl330 => {
+                    crate::xl330::config::homing_offset(joint.id)
+                }
+            };
+            joint.offset_ticks = Some(offset);
+            reading.offset_ticks = Some(offset);
+            if driver == crate::servo_calibration::Driver::Xl330 {
+                joint.zero_ticks = Some(2048);
+            }
+        }
+        self
     }
 
     /// Start from a known pose — typically [`crate::model::DEFAULT_POSITION`].
@@ -425,12 +470,99 @@ impl FakeIo {
 }
 
 impl RobotIo for FakeIo {
+    fn calibration_snapshot(&mut self) -> Result<crate::servo_calibration::Snapshot> {
+        use crate::servo_calibration::{Driver, Registers, Snapshot};
+        let (model, firmware, mode) = match self.servo_driver {
+            Driver::Feetech1910 => (7946, vec![3, 46], 4),
+            Driver::Xl330 => (1200, vec![4], 3),
+        };
+        Ok(Snapshot {
+            driver: self.servo_driver,
+            joints: self
+                .debug_device
+                .joints
+                .iter()
+                .enumerate()
+                .map(|(i, j)| Registers {
+                    id: j.id,
+                    model,
+                    firmware: firmware.clone(),
+                    mode,
+                    offset: self
+                        .debug_device
+                        .readings
+                        .iter()
+                        .find(|r| r.id == j.id)
+                        .and_then(|r| r.offset_ticks)
+                        .unwrap_or(0),
+                    min: self.persistent_limits[i].0,
+                    max: self.persistent_limits[i].1,
+                    locked: true,
+                })
+                .collect(),
+        })
+    }
+    fn calibration_apply(&mut self, snapshot: &crate::servo_calibration::Snapshot) -> Result<()> {
+        snapshot.validate()?;
+        if self
+            .debug_device
+            .readings
+            .iter()
+            .any(|r| r.torque != Some(false))
+        {
+            return Err(IoError::Calibration(
+                "unload before persistent calibration".into(),
+            ));
+        }
+        if snapshot.driver != self.servo_driver {
+            return Err(IoError::Calibration("snapshot driver mismatch".into()));
+        }
+        let actual = self.calibration_snapshot()?;
+        let mut joints = self.debug_device.joints;
+        let mut limits = self.persistent_limits;
+        for r in &snapshot.joints {
+            let i = actual
+                .joints
+                .iter()
+                .position(|j| j.id == r.id)
+                .ok_or_else(|| IoError::Calibration("snapshot joint mismatch".into()))?;
+            let got = &actual.joints[i];
+            if got.model != r.model
+                || got.firmware != r.firmware
+                || got.mode != r.mode
+                || !r.locked
+                || !(-4095..=4095).contains(&r.offset)
+                || (self.servo_driver == crate::servo_calibration::Driver::Xl330
+                    && r.offset != crate::xl330::config::homing_offset(r.id))
+            {
+                return Err(IoError::Calibration(
+                    "snapshot identity or fixed register mismatch".into(),
+                ));
+            }
+            joints[i].offset_ticks = Some(r.offset);
+            joints[i].min_ticks = Some(r.min);
+            joints[i].max_ticks = Some(r.max);
+            limits[i] = (r.min, r.max);
+        }
+        self.debug_device
+            .execute(&crate::servo_debug::DeviceOp::Configure { joints })?;
+        self.persistent_limits = limits;
+        if self.servo_driver == crate::servo_calibration::Driver::Feetech1910 {
+            // Match the physical persistence adapter's safe postcondition.
+            for r in &mut self.debug_device.readings {
+                r.output_limit = Some(0);
+                r.torque = Some(false);
+            }
+        }
+        Ok(())
+    }
+
     fn debug_imu(&mut self) -> Result<crate::servo_debug::ImuReading> {
         self.reads += 1;
         Ok(crate::servo_debug::ImuReading {
             quat: [1., 0., 0., 0.],
             gyro: [0.; 3],
-            counter: self.reads as u8,
+            counter: Some(self.reads as u8),
         })
     }
     fn debug_set_imu_mount(&mut self, _mount: [f64; 4]) -> Result<()> {
@@ -441,6 +573,20 @@ impl RobotIo for FakeIo {
         &mut self,
         op: &crate::servo_debug::DeviceOp,
     ) -> Result<Vec<crate::servo_debug::JointReading>> {
+        if let crate::servo_debug::DeviceOp::Configure { joints } = op
+            && self.servo_driver == crate::servo_calibration::Driver::Xl330
+        {
+            for j in joints {
+                if j.zero_ticks != Some(2048)
+                    || j.offset_ticks
+                        .is_some_and(|offset| offset != crate::xl330::config::homing_offset(j.id))
+                {
+                    return Err(IoError::Calibration(
+                        "XL330 zero and homing offset are fixed".into(),
+                    ));
+                }
+            }
+        }
         self.debug_device.execute(op)
     }
 
@@ -527,6 +673,63 @@ mod tests {
     use super::*;
     use crate::model::DEFAULT_POSITION;
 
+    #[test]
+    fn fake_driver_selects_identity_and_keeps_xl_fixed_knee_offset() {
+        use crate::servo_calibration::Driver;
+        let mut ft = FakeIo::new();
+        let ft_snapshot = ft.calibration_snapshot().unwrap();
+        assert_eq!(ft_snapshot.driver, Driver::Feetech1910);
+        assert_eq!(ft_snapshot.joints[0].model, 7946);
+        let mut xl = FakeIo::at(DEFAULT_POSITION).with_servo_driver(Driver::Xl330);
+        let snapshot = xl.calibration_snapshot().unwrap();
+        assert_eq!(snapshot.driver, Driver::Xl330);
+        for (i, r) in snapshot.joints.iter().enumerate() {
+            assert_eq!((r.model, r.mode), (1200, 3));
+            assert_eq!(r.offset, crate::xl330::config::homing_offset(r.id));
+            assert_eq!(xl.debug_device.joints[i].offset_ticks, Some(r.offset));
+        }
+        assert_eq!(xl.read().unwrap().positions, DEFAULT_POSITION);
+        assert_eq!(
+            xl.debug_device.readings[0].ticks,
+            ft.debug_device.readings[0].ticks
+        );
+        assert!(xl.calibration_apply(&ft_snapshot).is_err());
+    }
+    #[test]
+    fn fake_software_draft_does_not_commit_hardware_limits() {
+        use crate::servo_calibration::Driver;
+        use crate::servo_debug::DeviceOp;
+        for driver in [Driver::Feetech1910, Driver::Xl330] {
+            let mut io = FakeIo::new().with_servo_driver(driver);
+            let mut joints = io.debug_device.joints;
+            joints[0].min_ticks = Some(100);
+            joints[0].max_ticks = Some(3000);
+            if driver == Driver::Feetech1910 {
+                joints[0].offset_ticks = Some(123);
+            }
+            io.servo_debug(&DeviceOp::Configure { joints }).unwrap();
+            let before = io.calibration_snapshot().unwrap();
+            assert_eq!((before.joints[0].min, before.joints[0].max), (0, 4095));
+            if driver == Driver::Feetech1910 {
+                assert_eq!(before.joints[0].offset, 123);
+            }
+            let mut target = before.clone();
+            target.joints[0].min = 200;
+            target.joints[0].max = 3200;
+            io.calibration_apply(&target).unwrap();
+            assert_eq!(io.calibration_snapshot().unwrap(), target);
+            let mut bad = target.clone();
+            bad.joints[0].firmware = vec![0];
+            assert!(io.calibration_apply(&bad).is_err());
+            assert_eq!(io.calibration_snapshot().unwrap(), target);
+            if driver == Driver::Xl330 {
+                let mut bad = target.clone();
+                let knee = bad.joints.iter_mut().find(|r| r.id == 13).unwrap();
+                knee.offset = 0;
+                assert!(io.calibration_apply(&bad).is_err());
+            }
+        }
+    }
     /// The loop's whole contract in slice 1: whatever it writes, it reads back. A FakeIo
     /// that ignored writes would make every hold-pose test pass vacuously.
     #[test]

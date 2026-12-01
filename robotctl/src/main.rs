@@ -53,6 +53,7 @@ mod led;
 mod map;
 mod monitor;
 mod path_map;
+mod servo_debug;
 mod setup_code;
 mod show;
 mod vetbook;
@@ -137,6 +138,12 @@ struct Cli {
 /// `robotctl motors` later is additive rather than a restructure.
 #[derive(Subcommand, Debug)]
 enum Namespace {
+    /// Shared robotd servo-debug session (also available as robot debug).
+    Debug {
+        #[command(subcommand)]
+        command: servo_debug::DebugCommand,
+    },
+
     /// Save one fresh raw UYVY frame; geometry is printed to stderr.
     Frame {
         #[arg(long, default_value = "frame.uyvy")]
@@ -661,6 +668,12 @@ enum SetupCodeAction {
 
 #[derive(Subcommand, Debug)]
 enum RobotCommand {
+    /// Manage robotd's shared servo-debug session, modes and commissioning.
+    Debug {
+        #[command(subcommand)]
+        command: servo_debug::DebugCommand,
+    },
+
     /// Power the joints and ramp to the home pose, over about two seconds.
     ///
     /// **This moves every joint.** Have the robot on its stand, or hold it. Needs no policy — a
@@ -3952,6 +3965,11 @@ fn run_system(socket: &Path, command: SystemCommand) -> Result<(), Failure> {
 
 /// Power to the joints, through `robotd`.
 fn run_robot(socket: &Path, command: RobotCommand) -> Result<(), Failure> {
+    let command = match command {
+        RobotCommand::Debug { command } => return servo_debug::run(socket, command),
+        other => other,
+    };
+
     // Asked before connecting, so a robot is not dropped by a command the operator then aborts.
     // Same shape as `system reboot`, and for a more immediate reason: this one takes effect in
     // milliseconds and the robot is standing.
@@ -3967,6 +3985,7 @@ fn run_robot(socket: &Path, command: RobotCommand) -> Result<(), Failure> {
     client.hello()?;
 
     let (call, json) = match &command {
+        RobotCommand::Debug { .. } => unreachable!("routed above"),
         RobotCommand::Init { json } => (proto::Call::RobotInit, *json),
         RobotCommand::Relax { json, .. } => (proto::Call::RobotRelax, *json),
         RobotCommand::Enable { off, toggle, json } => (
@@ -4045,6 +4064,7 @@ fn run_robot(socket: &Path, command: RobotCommand) -> Result<(), Failure> {
         return Err(Failure::new(exit::REFUSED, reason));
     }
     match command {
+        RobotCommand::Debug { .. } => unreachable!("routed above"),
         RobotCommand::Init { .. } => println!("standing up — about two seconds to the home pose"),
         RobotCommand::Relax { .. } => println!("torque off"),
         // The daemon's own `reason` names the state it ended in, which is the only trustworthy
@@ -5932,6 +5952,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 }
             };
         }
+        Namespace::Debug { command } => return servo_debug::run(&cli.robot_socket, command),
         Namespace::Robot { command } => {
             return run_robot(&cli.robot_socket, command);
         }
@@ -8780,5 +8801,34 @@ mod tests {
         assert!(rendered.contains("installed"), "{rendered}");
         assert!(rendered.contains("0.1.0"), "{rendered}");
         assert!(rendered.contains("0.2.0"), "{rendered}");
+    }
+}
+
+#[cfg(test)]
+mod servo_debug_cli_tests {
+    use super::*;
+    #[test]
+    fn debug_commands_have_short_and_robot_namespaces() {
+        for prefix in [
+            vec!["robotctl", "debug"],
+            vec!["robotctl", "robot", "debug"],
+        ] {
+            for suffix in [
+                vec!["status", "--json"],
+                vec!["enter", "--yes"],
+                vec!["exit", "--yes"],
+                vec!["scan"],
+                vec!["mode", "follow", "--p", "20", "--yes"],
+                vec!["mode", "off", "--yes"],
+                vec!["prepare", "--yes"],
+                vec!["finish", "--yes"],
+            ] {
+                let args: Vec<_> = prefix.iter().chain(&suffix).copied().collect();
+                assert!(Cli::try_parse_from(args.clone()).is_ok(), "{args:?}");
+            }
+        }
+        assert!(
+            Cli::try_parse_from(["robotctl", "debug", "mode", "follow", "--p", "255"]).is_err()
+        );
     }
 }

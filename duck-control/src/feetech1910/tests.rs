@@ -432,3 +432,18 @@ fn debug_output_limit_rejects_mismatched_readback() {
     );
     assert!(mock.expected.is_empty());
 }
+
+#[test]
+fn debug_follow_rejects_multiturn_goals_before_any_bus_write() {
+    use crate::servo_debug::{DeviceOp, SimDevice};
+    for ticks in [-6144, -1, 4096, 10240] {
+        let mut bus = MockBus::default();
+        let result = super::debug::exchange(
+            &mut bus,
+            &mut SimDevice::default().joints,
+            &DeviceOp::FollowPosition { id: 20, ticks },
+        );
+        assert!(result.is_err());
+        assert!(bus.expected.is_empty());
+    }
+}

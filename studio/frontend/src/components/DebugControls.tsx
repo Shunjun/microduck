@@ -1,6 +1,7 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { Switch } from '@/components/ui/switch'
 import { Field, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Slider } from '@/components/ui/slider'
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
@@ -19,40 +20,38 @@ import type { Joint, DebugState } from '@/lib/model'
 import { labels, jointDisplayOrder } from '@/lib/motion'
 import { PoseView } from './PoseView'
 import { canEditZero, jointLimits, POSITION_MIN_TICKS, POSITION_MAX_TICKS } from '@/lib/calibration'
-import { referenceOffsetDegrees, debugModeRequest } from '@/lib/commissioning'
+import { referenceOffsetDegrees, debugModeRequest, setDebugEnabled } from '@/lib/commissioning'
 
 interface SessionProps {
   session: DebugSession
 }
 const modes = { off: '卸力', hold: '固定保持', follow: '柔顺跟随' }
 interface ToolbarProps extends SessionProps {
+  driver?: string
   commissioning?: boolean
+  started?: () => void
 }
-export function DebugToolbar({ session, commissioning = false }: ToolbarProps) {
+export function DebugToolbar({ session, commissioning = false, started, driver = 'feetech1910' }: ToolbarProps) {
   const { state, busy, run } = session
-  const { act } = useFeedback()
-  return (
-    <div className="flex flex-wrap items-center gap-2">
-      <Badge variant="secondary">
-        {state?.simulated ? '模拟设备 · ' : ''}
-        {commissioning ? '标定中' : state?.active ? '调试模式' : '正常控制'}
-      </Badge>
-      {!commissioning && <><Button
-        disabled={busy || !state || state.active}
-        onClick={() => act(() => run('enter'), '已进入调试并请求卸力，请扶稳实物')}
-      >
-        进入调试
-      </Button>
-      <Button
-        variant="outline"
-        disabled={busy || !state?.active}
-        onClick={() => act(() => run('exit'), '已退出调试，运动策略需要另行启用')}
-      >
-        退出调试
-      </Button></>}
-      <Modes session={session} />
-    </div>
-  )
+  const { act, confirm } = useFeedback()
+  const id = useId()
+  const [changing, setChanging] = useState(false)
+  return <div className="flex flex-wrap items-center gap-3">
+    <Field orientation="horizontal" className="w-auto">
+      <FieldLabel htmlFor={id}>调试模式</FieldLabel>
+      <Switch id={id} checked={!!state?.active} disabled={busy || changing || !state}
+        onCheckedChange={async enabled => {
+          if (!(await confirm(enabled ? '开启调试模式？' : '关闭调试模式？', enabled
+            ? commissioning ? driver === 'xl330' ? '请先扶稳鸭子。沿用预设零位并进入标定调试。' : '请先扶稳鸭子。将重置全部临时中位与本轮进度，再开启柔顺跟随。' : '请先扶稳鸭子。进入调试会暂停正常运动并卸力。'
+            : state?.calibration_temporary ? '将卸力并取消本轮未完成标定，恢复原偏移；原配置文件不变。' : '关节将卸力并退出调试会话，运动需要另行启用。'))) return
+          setChanging(true)
+          try { await act(() => setDebugEnabled(enabled, commissioning, state?.p ?? 20, { run, started, prepareZero: driver !== 'xl330' }), enabled ? '调试模式已开启' : '调试模式已关闭') }
+          finally { setChanging(false) }
+        }} />
+    </Field>
+    <Badge variant="secondary">{state?.simulated ? '模拟设备 · ' : ''}{state?.active ? commissioning ? '标定中' : '已开启' : '已关闭'}</Badge>
+    <Modes session={session} />
+  </div>
 }
 
 function Modes({ session }: SessionProps) {

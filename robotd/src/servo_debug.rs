@@ -21,6 +21,7 @@ mod draft;
 mod encoder_fault;
 mod follow;
 pub(crate) mod hardware_zero;
+pub(crate) mod transaction;
 
 // Output drive ceiling, not 25% of a measured shaft torque. SRAM only.
 const FOLLOW_OUTPUT_LIMIT: u16 = 250;
@@ -99,6 +100,7 @@ pub enum Mode {
 }
 #[derive(Clone, Serialize)]
 pub struct Status {
+    pub calibration_temporary: bool,
     pub calibration_required: bool,
     pub calibration_error: Option<String>,
     pub speed_rad_s_per_unit: Option<f64>,
@@ -163,6 +165,7 @@ impl Status {
             }
         });
         Self {
+            calibration_temporary: false,
             calibration_required: bootstrap,
             calibration_error,
             speed_rad_s_per_unit: document["speed_rad_s_per_unit"].as_f64(),
@@ -271,10 +274,10 @@ impl Hub {
             queue.push_back(Pending {
                 request,
                 reply,
-                until: Instant::now() + Duration::from_secs(8),
+                until: Instant::now() + Duration::from_secs(45),
             });
         }
-        tokio::time::timeout(Duration::from_secs(9), receive)
+        tokio::time::timeout(Duration::from_secs(46), receive)
             .await
             .map_err(|_| "robotd debug request timed out".to_owned())?
             .map_err(|_| "control thread stopped".to_owned())?
@@ -322,6 +325,7 @@ pub struct Controller {
     output_limits: [Option<u16>; NUM_JOINTS],
     encoder_fault: encoder_fault::Guard,
     draft: Option<draft::Draft>,
+    saved_settings: Option<[JointSetting; NUM_JOINTS]>,
 }
 impl Controller {
     pub fn new(hub: &Hub) -> Self {
@@ -341,6 +345,7 @@ impl Controller {
             output_limits: [None; NUM_JOINTS],
             encoder_fault: encoder_fault::Guard::default(),
             draft: None,
+            saved_settings: None,
         }
     }
     pub fn may_hold(&self) -> bool {
@@ -360,7 +365,30 @@ impl Controller {
         ) {
             self.may_hold = true;
         }
-        let readings = io.servo_debug(&op).map_err(|e| e.to_string())?;
+        // Diagnostic only: distinguish an attempted host goal from an acknowledged bus write.
+        if let DeviceOp::Position { id, ticks } | DeviceOp::FollowPosition { id, ticks } = &op {
+            let previous_target = JOINT_IDS
+                .iter()
+                .position(|joint| joint == id)
+                .and_then(|i| self.target.map(|targets| targets[i]));
+            let measured = self
+                .status
+                .readings
+                .iter()
+                .find(|reading| reading.id == *id);
+            tracing::debug!(target: "servo_debug_diagnostic", id, requested_ticks = ticks,
+                ?previous_target, ?measured, mode = ?self.status.mode,
+                commissioning = self.status.calibration_required, "Goal write requested");
+        }
+        let readings = io.servo_debug(&op).map_err(|e| {
+            tracing::warn!(target: "servo_debug_diagnostic", operation = ?op, error = %e,
+                "Debug bus operation failed");
+            e.to_string()
+        })?;
+        if let DeviceOp::Position { id, ticks } | DeviceOp::FollowPosition { id, ticks } = &op {
+            tracing::debug!(target: "servo_debug_diagnostic", id, requested_ticks = ticks,
+                "Goal write sent; servo acceptance requires feedback");
+        }
         if matches!(
             op,
             DeviceOp::Torque {
@@ -483,6 +511,7 @@ impl Controller {
             && Instant::now() < pending.until
         {
             let finish = matches!(pending.request, Request::Finish);
+            let reference_capture = matches!(pending.request, Request::ReferenceCapture);
             let persist = matches!(
                 pending.request,
                 Request::Save
@@ -510,7 +539,10 @@ impl Controller {
             } else {
                 self.execute(&hub.path, io, pending.request)
             };
+            // Reference capture is metadata-only. A rejected sample or failed draft
+            // save cannot have changed motor state; keep its existing support.
             if result.is_err()
+                && !reference_capture
                 && !paused
                 && (self.may_hold
                     || self.status.mode != Mode::Off
@@ -557,11 +589,9 @@ impl Controller {
                 match io.debug_imu() {
                     Ok(sample) => {
                         let now = Instant::now();
-                        if self
-                            .imu_samples
-                            .back()
-                            .is_none_or(|(_, s)| s.counter != sample.counter)
-                        {
+                        if self.imu_samples.back().is_none_or(|(_, s)| {
+                            sample.counter.is_none() || s.counter != sample.counter
+                        }) {
                             self.imu_samples.push_back((now, sample.clone()));
                             while self
                                 .imu_samples
@@ -670,6 +700,17 @@ impl Controller {
     ) -> Result<(), String> {
         self.status.error = None;
         if matches!(r, Request::Enter) {
+            if transaction::pending(path)
+                && (self.draft.is_none() || transaction::recovery_required(path))
+            {
+                transaction::recover(path, io)?;
+                self.draft = None;
+                self.status = Status::from_profile(
+                    path,
+                    self.status.simulated,
+                    self.status.calibration_required,
+                );
+            }
             self.target = None;
             self.status.moving = false;
             self.device(io, DeviceOp::Read)?;
@@ -682,6 +723,61 @@ impl Controller {
                     on: false,
                 },
             )?;
+            if self.draft.is_none() {
+                let doc = self.document(path)?;
+                if doc["servo_calibration_storage"] == "device-v1"
+                    && !self.status.calibration_required
+                {
+                    let snapshot = io.calibration_snapshot().map_err(|e| e.to_string())?;
+                    let hydrated = crate::hardware::hydrate_document(doc, &snapshot)
+                        .map_err(|e| e.to_string())?;
+                    self.status.settings = serde_json::from_value(hydrated["joints"].clone())
+                        .map_err(|e| e.to_string())?;
+                    self.saved_settings = Some(self.status.settings);
+                } else if let Ok(snapshot) = io.calibration_snapshot()
+                    && snapshot.driver == duck_control::servo_calibration::Driver::Xl330
+                {
+                    transaction::begin(path, io)?;
+                    let joints = std::array::from_fn(|i| {
+                        let r = &snapshot.joints[i];
+                        JointSetting {
+                            id: r.id,
+                            zero_ticks: Some(2048),
+                            offset_ticks: Some(r.offset),
+                            direction: self.status.settings[i].direction.or(Some(1)),
+                            min_ticks: Some(r.min),
+                            max_ticks: Some(r.max),
+                        }
+                    });
+                    let pose = std::array::from_fn(|i| {
+                        reference_target(joints[i], DEFAULT_POSITION[i])
+                            .unwrap_or(2048.)
+                            .round() as i32
+                    });
+                    let mut document = settings_document_in(self.document(path)?, &joints)?;
+                    document["commissioning_reference_ticks"] = json!(pose);
+                    document["commissioning_pending"] = json!(true);
+                    document["speed_rad_s_per_unit"] =
+                        json!(duck_control::xl330::config::RAD_PER_SEC_PER_COUNT);
+                    document["current_ma_per_unit"] = json!(1.0);
+                    let mount = self
+                        .status
+                        .imu_mount
+                        .unwrap_or(duck_control::xl330::imu::DEFAULT_MOUNT);
+                    document["imu_mount"] = json!(mount);
+                    self.status.settings = joints;
+                    self.status.reference_ticks = Some(pose);
+                    self.status.speed_rad_s_per_unit =
+                        Some(duck_control::xl330::config::RAD_PER_SEC_PER_COUNT);
+                    self.status.current_ma_per_unit = Some(1.0);
+                    self.status.imu_mount = Some(mount);
+                    self.status.calibration_temporary = true;
+                    self.draft = Some(draft::Draft {
+                        document,
+                        restore: joints,
+                    });
+                }
+            }
             self.device(
                 io,
                 DeviceOp::Configure {
@@ -694,11 +790,43 @@ impl Controller {
             self.samples.clear();
             return Ok(());
         }
+        if transaction::recovery_required(path)
+            && !matches!(
+                r,
+                Request::Status
+                    | Request::Probe
+                    | Request::Exit
+                    | Request::Finish
+                    | Request::Torque { on: false, .. }
+                    | Request::Mode {
+                        mode: Mode::Off,
+                        ..
+                    }
+            )
+        {
+            return Err(
+                "servo calibration transaction requires recovery; exit debug or retry Finish"
+                    .into(),
+            );
+        }
         if matches!(r, Request::Probe) {
             return self.device(io, DeviceOp::Read);
         }
         if !self.status.active {
             return Err("enter servo debug mode first".into());
+        }
+        if matches!(
+            r,
+            Request::SetZero { .. }
+                | Request::Capture
+                | Request::Save
+                | Request::ReferencePrepare
+                | Request::ReferenceCapture
+        ) && io
+            .calibration_snapshot()
+            .is_ok_and(|s| s.driver == duck_control::servo_calibration::Driver::Xl330)
+        {
+            return Err("XL330 uses fixed zero; skip zero calibration".into());
         }
         match r {
             Request::SimulatePosition { id, ticks } => {
@@ -779,14 +907,11 @@ impl Controller {
                         on: false,
                     },
                 )?;
-                let mut doc = self.document(path)?;
-                let pending = doc
-                    .as_object_mut()
-                    .is_some_and(|d| d.remove("commissioning_pending").is_some());
-                if self.draft.is_some() || pending {
-                    write_document(path, &doc)?;
-                }
+                let doc = self.document(path)?;
+                transaction::commit(path, io, &self.status.settings, doc)?;
+                self.saved_settings = Some(self.status.settings);
                 self.draft = None;
+                self.status.calibration_temporary = false;
                 self.status.active = false;
                 self.status.mode = Mode::Off;
             }
@@ -1000,6 +1125,9 @@ impl Controller {
                             )?;
                         }
                     }
+                    tracing::info!(target: "servo_debug_diagnostic", mode = ?mode,
+                        ids = ?JOINT_IDS, targets = ?pose,
+                        "Establishing initial measured holding goals before torque enable");
                     for (i, &ticks) in pose.iter().enumerate() {
                         self.device(
                             io,
@@ -1161,6 +1289,7 @@ fn save_settings(
 ) -> Result<(), String> {
     save_step(path, settings_document(path, joints)?, pending)
 }
+#[cfg(test)]
 fn settings_document(path: &Path, joints: &[JointSetting; NUM_JOINTS]) -> Result<Value, String> {
     settings_document_in(calibration_document(path)?, joints)
 }
@@ -1281,6 +1410,63 @@ mod workflow_tests {
         (dir, hub, c, io)
     }
     #[test]
+    fn xl330_initialization_skips_zero_but_stages_editable_direction_and_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = Hub::new(dir.path().join("profile.json"), true, true);
+        let mut c = Controller::new(&h);
+        let mut io = Safety::new(
+            FakeIo::new().with_servo_driver(duck_control::servo_calibration::Driver::Xl330),
+            SafetyConfig::default(),
+        );
+        c.execute(&h.path, &mut io, Request::Enter).unwrap();
+        assert!(c.status.reference_ticks.is_some());
+        assert!(c.status.calibration_temporary);
+        assert!(c.status.settings.iter().all(|j| j.direction == Some(1)));
+        assert_eq!(c.status.settings[3].offset_ticks, Some(-512));
+        assert!(
+            c.execute(
+                &h.path,
+                &mut io,
+                Request::SetZero {
+                    id: 23,
+                    ticks: 2100
+                }
+            )
+            .is_err()
+        );
+        let mut joints = c.status.settings;
+        joints[0].direction = Some(-1);
+        joints[0].min_ticks = Some(100);
+        c.execute(&h.path, &mut io, Request::Settings { joints })
+            .unwrap();
+        assert_eq!(c.status.settings[0].direction, Some(-1));
+        c.execute(
+            &h.path,
+            &mut io,
+            Request::JointCalibration {
+                id: 21,
+                direction: Some(-1),
+                direction_start_ticks: None,
+                positive_ticks: None,
+                negative_ticks: None,
+                min_ticks: 100,
+                max_ticks: 4000,
+                mirror: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(c.status.settings[1].direction, Some(-1));
+        assert_eq!(c.status.settings[1].zero_ticks, Some(2048));
+        assert_eq!(c.status.settings[11].zero_ticks, Some(2048));
+        assert_eq!(io.calibration_snapshot().unwrap().joints[3].offset, -512);
+        assert!(
+            !h.path.exists(),
+            "draft must not prematurely mark initialized"
+        );
+        c.execute(&h.path, &mut io, Request::Exit).unwrap();
+        assert!(!transaction::pending(&h.path));
+    }
+    #[test]
     fn finish_requires_saved_units_mount_and_joints_and_only_unloads() {
         let (_d, h, mut c, mut io) = setup();
         c.execute(&h.path, &mut io, Request::Enter).unwrap();
@@ -1294,6 +1480,13 @@ mod workflow_tests {
         assert!(c.execute(&h.path, &mut io, finish()).is_err());
         assert!(c.execute(&h.path, &mut io, units(0.0)).is_err());
         assert!(!h.path.exists());
+        let mut joints = c.status.settings;
+        for joint in &mut joints {
+            joint.min_ticks = Some(100);
+            joint.max_ticks = Some(4000);
+        }
+        c.execute(&h.path, &mut io, Request::Settings { joints })
+            .unwrap();
         save_settings(&h.path, &c.status.settings, false).unwrap();
         c.execute(&h.path, &mut io, units(0.1)).unwrap();
         assert!(
@@ -1307,6 +1500,42 @@ mod workflow_tests {
         assert!(!c.status.active);
         assert!(c.target.is_none());
         assert_eq!(io.gain(), None);
+        let reopened = Hub::new(h.path.clone(), true, false);
+        let mut c = Controller::new(&reopened);
+        c.execute(&h.path, &mut io, Request::Enter).unwrap();
+        let mut unsaved = c.status.settings;
+        unsaved[1].direction = Some(-1);
+        unsaved[1].min_ticks = Some(200);
+        c.execute(&h.path, &mut io, Request::Settings { joints: unsaved })
+            .unwrap();
+        c.execute(&h.path, &mut io, units(0.2)).unwrap();
+        let metadata: Value = serde_json::from_slice(&std::fs::read(&h.path).unwrap()).unwrap();
+        assert!(metadata["joints"][0].get("min_ticks").is_none());
+        assert_eq!(
+            metadata["joints"][1]["direction"], 1,
+            "units must not save session edits"
+        );
+        c.execute(&h.path, &mut io, set_zero(JOINT_IDS[0], 2053))
+            .unwrap();
+        assert_eq!(c.status.settings[1].min_ticks, Some(200));
+        assert_eq!(
+            io.calibration_snapshot().unwrap().joints[1].min,
+            100,
+            "another joint's unsaved limit must not be committed"
+        );
+        assert!(c.execute(&h.path, &mut io, finish()).is_err());
+        let saved = c.saved_settings.unwrap();
+        c.execute(&h.path, &mut io, Request::Settings { joints: saved })
+            .unwrap();
+        c.execute(&h.path, &mut io, finish()).unwrap();
+        let readings = io.servo_debug(&DeviceOp::Read).unwrap();
+        assert!(
+            readings
+                .iter()
+                .all(|r| r.torque == Some(false) && r.output_limit == Some(1000))
+        );
+        let metadata: Value = serde_json::from_slice(&std::fs::read(&h.path).unwrap()).unwrap();
+        assert!(metadata["joints"][0].get("offset_ticks").is_none());
     }
 
     fn set_zero(id: u8, ticks: i32) -> Request {
@@ -1713,7 +1942,7 @@ mod workflow_tests {
                 duck_control::servo_debug::ImuReading {
                     quat: [1., 0., 0., 0.],
                     gyro: [0.; 3],
-                    counter: i as u8,
+                    counter: Some(i as u8),
                 },
             ));
         }
@@ -1909,7 +2138,7 @@ mod transition_tests {
         let mut recovered = Safety::new(FakeIo::new(), SafetyConfig::default());
         c.execute(&path, &mut recovered, Request::Finish).unwrap();
         assert!(profile().get("commissioning_pending").is_none());
-        assert!(crate::hardware::load_feetech_config(&path).is_ok());
+        assert!(crate::hardware::initialized(&path));
     }
 
     #[test]

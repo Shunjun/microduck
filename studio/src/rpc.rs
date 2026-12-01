@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 pub async fn call(socket: &Path, params: Value) -> Result<Value, String> {
-    tokio::time::timeout(Duration::from_secs(12),async {
+    tokio::time::timeout(Duration::from_secs(50),async {
         let mut stream=tokio::net::UnixStream::connect(socket).await.map_err(|e|format!("无法连接 robotd：{e}"))?;
         let mut data=serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"method":duck_ipc_proto::method::ROBOT_SERVO_DEBUG,"params":params})).map_err(|e|e.to_string())?;
         data.push(b'\n');stream.write_all(&data).await.map_err(|e|e.to_string())?;

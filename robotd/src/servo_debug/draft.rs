@@ -7,10 +7,19 @@ pub(super) struct Draft {
 }
 impl Controller {
     pub(super) fn document(&self, path: &Path) -> Result<Value, String> {
-        self.draft
-            .as_ref()
-            .map(|d| Ok(d.document.clone()))
-            .unwrap_or_else(|| calibration_document(path))
+        if let Some(draft) = &self.draft {
+            return Ok(draft.document.clone());
+        }
+        let mut document = calibration_document(path)?;
+        // Completed profiles intentionally contain directions only. Enter has read
+        // and verified these live settings from hardware; use them for maintenance
+        // calculations without repopulating the persisted metadata with encoder values.
+        if document["servo_calibration_storage"] == "device-v1"
+            && let Some(saved) = self.saved_settings
+        {
+            document["joints"] = serde_json::to_value(saved).map_err(|e| e.to_string())?;
+        }
+        Ok(document)
     }
     pub(super) fn current_settings(
         &self,
@@ -40,6 +49,26 @@ impl Controller {
             self.status.saved = None;
             Ok(())
         } else {
+            if doc["servo_calibration_storage"] == "device-v1" {
+                // Metadata-only updates (IMU/units) must not accidentally persist
+                // the live encoder fields hydrated by document().
+                doc["joints"] = json!(
+                    doc["joints"]
+                        .as_array()
+                        .ok_or("missing joint metadata")?
+                        .iter()
+                        .map(|j| json!({"id":j["id"], "direction":j["direction"]}))
+                        .collect::<Vec<_>>()
+                );
+                for key in [
+                    "commissioning_reference_ticks",
+                    "commissioning_midpoint_prepared",
+                ] {
+                    doc.as_object_mut()
+                        .ok_or("invalid calibration document")?
+                        .remove(key);
+                }
+            }
             save_step(path, doc, pending)
         }
     }
@@ -73,6 +102,19 @@ impl Controller {
         path: &Path,
         io: &mut duck_control::safety::Safety<T>,
     ) -> Result<(), String> {
+        // Recover before requiring a readable normal position frame, even when
+        // ordinary maintenance had no in-memory draft.
+        let had_transaction = transaction::pending(path);
+        transaction::recover(path, io)?;
+        if self.draft.is_none() && had_transaction {
+            let snapshot = io.calibration_snapshot().map_err(|e| e.to_string())?;
+            let doc = crate::hardware::hydrate_document(calibration_document(path)?, &snapshot)
+                .map_err(|e| e.to_string())?;
+            let joints =
+                serde_json::from_value(doc["joints"].clone()).map_err(|e| e.to_string())?;
+            self.device(io, DeviceOp::Configure { joints })?;
+            self.status.settings = joints;
+        }
         if let Some(draft) = &self.draft {
             let restore = draft.restore;
             self.device(io, DeviceOp::Configure { joints: restore })?;
@@ -158,8 +200,8 @@ mod tests {
         assert!(c.draft.is_none());
         assert_eq!(
             std::fs::read_dir(dir.path()).unwrap().count(),
-            2,
-            "one atomic commit and one original-file backup"
+            1,
+            "finished metadata remains; the recovery journal is removed"
         );
     }
 }

@@ -59,6 +59,11 @@ pub fn exchange<B: RegisterBus>(
     let mut write: Option<(Vec<u8>, u8, Vec<Vec<u8>>)> = None;
     match op {
         DeviceOp::Position { id, ticks } | DeviceOp::FollowPosition { id, ticks } => {
+            if !(0..=4095).contains(ticks) {
+                return Err(error(format!(
+                    "servo {id}: goal {ticks} outside position-mode command range 0..4095; prepare midpoint before enabling follow"
+                )));
+            }
             let j = settings
                 .iter()
                 .find(|j| j.id == *id)
@@ -124,8 +129,20 @@ pub fn exchange<B: RegisterBus>(
         .map(|j| {
             let reading = (|| {
                 identify(bus, j.id)?;
-                let s = ServoFeedback::parse(&bus.read(j.id, 56, 15)?)?;
+                let raw = bus.read(j.id, 56, 15)?;
+                let s = ServoFeedback::parse(&raw)?;
+                let goal_raw = u16::from_le_bytes([raw[11], raw[12]]);
+                let goal =
+                    i32::from(goal_raw & 0x7fff) * if goal_raw & 0x8000 != 0 { -1 } else { 1 };
                 let torque = bus.read(j.id, 40, 1)?[0] != 0;
+                // Idle polling must not evict the short commissioning event history.
+                if torque {
+                    tracing::debug!(target: "servo_debug_diagnostic", id = j.id,
+                        measured_ticks = s.position_ticks, goal_feedback_ticks = goal,
+                        goal_feedback_raw = goal_raw, speed_raw = s.speed_raw,
+                        load_raw = s.load_raw, moving = s.moving, hardware_status = s.status,
+                        "Servo position and active goal feedback");
+                }
                 let p = bus.read(j.id, 21, 1)?[0];
                 Ok(JointReading {
                     id: j.id,
@@ -208,6 +225,26 @@ impl CommissioningIo {
     }
 }
 impl crate::RobotIo for CommissioningIo {
+    fn calibration_snapshot(&mut self) -> Result<crate::servo_calibration::Snapshot> {
+        let ids: Vec<_> = self.settings.iter().map(|joint| joint.id).collect();
+        super::calibration::snapshot(&mut self.bus, &ids)
+    }
+    fn calibration_apply(&mut self, snapshot: &crate::servo_calibration::Snapshot) -> Result<()> {
+        self.offsets_ready = false;
+        self.offsets_required = [true; NUM_JOINTS];
+        let ids: Vec<_> = self.settings.iter().map(|joint| joint.id).collect();
+        if snapshot
+            .joints
+            .iter()
+            .map(|joint| joint.id)
+            .collect::<Vec<_>>()
+            != ids
+        {
+            return Err(error("calibration IDs/order must match commissioning bus"));
+        }
+        super::calibration::apply(&mut self.bus, snapshot)
+    }
+
     fn debug_imu(&mut self) -> Result<crate::servo_debug::ImuReading> {
         read_imu(&mut self.bus)
     }
@@ -241,11 +278,7 @@ impl crate::RobotIo for CommissioningIo {
         Err(error("commissioning: use debug interface"))
     }
     fn set_torque(&mut self, on: bool) -> Result<()> {
-        exchange(
-            &mut self.bus,
-            &mut self.settings,
-            &DeviceOp::Torque { id: None, on },
-        )?;
+        self.servo_debug(&DeviceOp::Torque { id: None, on })?;
         Ok(())
     }
     fn reboot(&mut self, _: u8) -> Result<()> {
@@ -278,7 +311,7 @@ pub fn read_imu<B: RegisterBus>(bus: &mut B) -> Result<crate::servo_debug::ImuRe
     Ok(crate::servo_debug::ImuReading {
         quat: data.quat,
         gyro,
-        counter: raw[12],
+        counter: Some(raw[12]),
     })
 }
 

@@ -42,7 +42,7 @@ pub(super) fn encode_position(ticks: i32) -> Result<u16> {
     Ok(magnitude | if ticks < 0 { 0x8000 } else { 0 })
 }
 
-fn signed_magnitude(raw: u16) -> i32 {
+pub(super) fn signed_magnitude(raw: u16) -> i32 {
     let magnitude = i32::from(raw & 0x7fff);
     if raw & 0x8000 != 0 {
         -magnitude

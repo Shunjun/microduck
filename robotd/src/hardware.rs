@@ -1,4 +1,4 @@
-//! Motor backend selection, validated calibration loading and unloaded offset replay.
+//! Motor backend selection and runtime calibration read from servo registers.
 use std::path::Path;
 use std::time::Duration;
 
@@ -90,6 +90,7 @@ pub fn validate_document_for_finish(
     validate_fields(path, control_fields(value))
 }
 
+#[cfg(test)]
 pub fn load_feetech_config(path: &Path) -> Result<FeetechConfig> {
     let fields = calibration_fields(path)?;
     //Compatible: a complete profile from before the wizard has no pending marker.
@@ -131,12 +132,12 @@ fn validate_fields(path: &Path, mut fields: serde_json::Value) -> Result<Feetech
     Ok(config)
 }
 
-pub fn open_commissioning(port: &str, path: &Path) -> Result<BusIo> {
-    let mut bus = duck_control::feetech1910::SerialBus::open(port)?;
-    let settings =
-        crate::servo_debug::hardware_zero::prepare(&mut bus, path).map_err(IoError::Bus)?;
-    duck_control::feetech1910::debug::CommissioningIo::with_settings(bus, settings)
-        .map(|io| BusIo::Commissioning(Box::new(io)))
+pub fn open_commissioning(port: &str, _path: &Path, driver: MotorDriver) -> Result<BusIo> {
+    match driver {
+        MotorDriver::Feetech1910 => duck_control::feetech1910::debug::CommissioningIo::open(port)
+            .map(|io| BusIo::Commissioning(Box::new(io))),
+        MotorDriver::Xl330 => DynamixelIo::open(port, true).map(|io| BusIo::Xl330(Box::new(io))),
+    }
 }
 
 pub enum BusIo {
@@ -147,12 +148,21 @@ pub enum BusIo {
 
 impl BusIo {
     pub fn open_feetech(port: &str, calibration: &Path) -> Result<Self> {
-        // Validate the complete calibration before opening a device or sending any packets.
-        load_feetech_config(calibration)?;
+        if !initialized(calibration) {
+            return Err(IoError::Calibration(
+                "device calibration is incomplete or requires recovery".into(),
+            ));
+        }
+        let doc: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(calibration).map_err(|e| IoError::Calibration(e.to_string()))?,
+        )
+        .map_err(|e| IoError::Calibration(e.to_string()))?;
         let mut bus = duck_control::feetech1910::SerialBus::open(port)?;
-        crate::servo_debug::hardware_zero::prepare(&mut bus, calibration).map_err(IoError::Bus)?;
-        let config = load_feetech_config(calibration)?;
-        FeetechIo::new(bus, config).map(|io| Self::Feetech1910(Box::new(io)))
+        let snapshot = duck_control::feetech1910::calibration::snapshot(&mut bus, &JOINT_IDS)?;
+        let fields = hydrate_document(doc, &snapshot)?;
+        let config = validate_document_for_finish(calibration, fields)
+            .map_err(|e| IoError::Calibration(e.to_string()))?;
+        FeetechIo::from_registers(bus, config).map(|io| Self::Feetech1910(Box::new(io)))
     }
 
     pub fn imu_answers(&mut self) -> Result<bool> {
@@ -205,6 +215,16 @@ macro_rules! dispatch {
 }
 
 impl RobotIo for BusIo {
+    fn calibration_snapshot(&mut self) -> Result<duck_control::servo_calibration::Snapshot> {
+        dispatch!(self, calibration_snapshot)
+    }
+    fn calibration_apply(
+        &mut self,
+        snapshot: &duck_control::servo_calibration::Snapshot,
+    ) -> Result<()> {
+        dispatch!(self, calibration_apply, snapshot)
+    }
+
     fn debug_imu(&mut self) -> Result<duck_control::servo_debug::ImuReading> {
         dispatch!(self, debug_imu)
     }
@@ -308,5 +328,132 @@ mod tests {
     fn both_drivers_address_the_same_bus_imu() {
         assert_eq!(MotorDriver::Feetech1910.imu_id(), 200);
         assert_eq!(MotorDriver::Xl330.imu_id(), 200);
+    }
+}
+
+/// Only metadata is authoritative on the host after device-backed commissioning.
+pub(crate) fn initialized(path: &Path) -> bool {
+    if crate::servo_debug::transaction::pending(path) {
+        return false;
+    }
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .is_some_and(|v| v["servo_calibration_storage"] == "device-v1" && v["initialized"] == true)
+}
+
+pub(crate) fn hydrate_document(
+    mut doc: serde_json::Value,
+    snapshot: &duck_control::servo_calibration::Snapshot,
+) -> Result<serde_json::Value> {
+    snapshot.validate()?;
+    if doc["servo_calibration_storage"] != "device-v1"
+        || doc["initialized"] != true
+        || doc["servo_driver"]
+            != serde_json::to_value(snapshot.driver)
+                .map_err(|e| IoError::Calibration(e.to_string()))?
+    {
+        return Err(IoError::Calibration(
+            "finish device-backed commissioning before normal control".into(),
+        ));
+    }
+    if snapshot.joints.iter().map(|r| r.id).collect::<Vec<_>>() != JOINT_IDS {
+        return Err(IoError::Calibration("hardware joint order mismatch".into()));
+    }
+    let identity = doc["servo_identity"].as_array().ok_or_else(|| {
+        IoError::Calibration("hardware identity record missing; recommission required".into())
+    })?;
+    if identity.len() != NUM_JOINTS
+        || snapshot.joints.iter().any(|r| {
+            !identity.iter().any(|v| {
+                v["id"] == r.id
+                    && v["model"] == r.model
+                    && v["firmware"] == serde_json::json!(r.firmware)
+                    && v["mode"] == r.mode
+            })
+        })
+    {
+        return Err(IoError::Calibration(
+            "servo model, firmware or mode changed; recommission required".into(),
+        ));
+    }
+    let rows = doc["joints"]
+        .as_array()
+        .ok_or_else(|| IoError::Calibration("installation directions missing".into()))?;
+    if rows.len() != NUM_JOINTS {
+        return Err(IoError::Calibration(
+            "15 installation directions required".into(),
+        ));
+    }
+    let mut result = Vec::new();
+    for r in &snapshot.joints {
+        let row = rows
+            .iter()
+            .find(|j| j["id"] == r.id)
+            .ok_or_else(|| IoError::Calibration("joint installation metadata missing".into()))?;
+        let direction = row["direction"]
+            .as_i64()
+            .ok_or_else(|| IoError::Calibration("saved installation direction missing".into()))?;
+        if ![-1, 1].contains(&direction) {
+            return Err(IoError::Calibration(
+                "invalid installation direction".into(),
+            ));
+        }
+        result.push(serde_json::json!({"id":r.id,"zero_ticks":2048,"offset_ticks":r.offset,"direction":direction,"min_ticks":r.min,"max_ticks":r.max}));
+    }
+    doc["joints"] = serde_json::json!(result);
+    Ok(doc)
+}
+
+#[cfg(test)]
+mod device_metadata_tests {
+    use super::*;
+    use duck_control::servo_calibration::{Driver, Registers, Snapshot};
+    fn fixture() -> (serde_json::Value, Snapshot) {
+        let snapshot = Snapshot {
+            driver: Driver::Feetech1910,
+            joints: JOINT_IDS
+                .iter()
+                .map(|&id| Registers {
+                    id,
+                    model: 7946,
+                    firmware: vec![3, 46],
+                    mode: 4,
+                    offset: 123,
+                    min: 1000,
+                    max: 3000,
+                    locked: true,
+                })
+                .collect(),
+        };
+        let doc = serde_json::json!({"servo_calibration_storage":"device-v1","initialized":true,"servo_driver":"feetech1910",
+            "servo_identity":snapshot.joints.iter().map(|r|serde_json::json!({"id":r.id,"model":r.model,"firmware":r.firmware,"mode":r.mode})).collect::<Vec<_>>(),
+            "joints":JOINT_IDS.iter().map(|&id|serde_json::json!({"id":id,"direction":-1,"zero_ticks":9,"offset_ticks":999,"min_ticks":2,"max_ticks":3})).collect::<Vec<_>>()});
+        (doc, snapshot)
+    }
+    #[test]
+    fn device_registers_override_every_legacy_encoder_field_without_replaying_it() {
+        let (doc, snapshot) = fixture();
+        let hydrated = hydrate_document(doc, &snapshot).unwrap();
+        for j in hydrated["joints"].as_array().unwrap() {
+            assert_eq!(j["zero_ticks"], 2048);
+            assert_eq!(j["offset_ticks"], 123);
+            assert_eq!(j["min_ticks"], 1000);
+            assert_eq!(j["max_ticks"], 3000);
+            assert_eq!(j["direction"], -1);
+        }
+    }
+    #[test]
+    fn changed_identity_or_missing_saved_direction_requires_recommissioning() {
+        let (doc, snapshot) = fixture();
+        let mut changed = snapshot.clone();
+        changed.joints[0].firmware = vec![3, 47];
+        assert!(hydrate_document(doc.clone(), &changed).is_err());
+        let mut missing = doc;
+        missing["joints"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("direction");
+        assert!(hydrate_document(missing, &snapshot).is_err());
     }
 }

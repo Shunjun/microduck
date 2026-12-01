@@ -150,7 +150,7 @@ pub(super) const READ_ADDR: u8 = 124;
 pub(super) const READ_LEN: u8 = 12;
 
 /// 0.229 rev/min per count, in rad/s.
-pub(super) const RAD_PER_SEC_PER_COUNT: f64 = 0.229 * (2.0 * PI / 60.0);
+pub const RAD_PER_SEC_PER_COUNT: f64 = 0.229 * (2.0 * PI / 60.0);
 
 /// The second, slower block: `present_input_voltage` (144, `u16`) then `present_temperature`
 /// (146, `u8`). Three bytes covers both, so voltage and thermals cost *one* extra transaction

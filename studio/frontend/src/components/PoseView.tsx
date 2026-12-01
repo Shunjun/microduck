@@ -11,10 +11,11 @@ interface PoseProps {
   orientation?: number[]
   label: string
   selectedJoint?: number
+  focusSelected?: boolean
   rotationDirection?: number
   children?: ReactNode
 }
-export function PoseView({ angles, orientation, label, selectedJoint = -1, rotationDirection = 0, children }: PoseProps) {
+export function PoseView({ angles, orientation, label, selectedJoint = -1, rotationDirection = 0, focusSelected = false, children }: PoseProps) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const surface = useRef<HTMLDivElement>(null)
   const engine = useRef<Preview | null>(null)
@@ -38,6 +39,7 @@ export function PoseView({ angles, orientation, label, selectedJoint = -1, rotat
   }, [angles, orientation])
   useEffect(() => { engine.current?.highlightJoint(selectedJoint) }, [selectedJoint])
   useEffect(() => { engine.current?.showRotation(rotationDirection) }, [rotationDirection])
+  useEffect(() => { if (loaded && focusSelected && selectedJoint >= 0) engine.current?.focusJoint(selectedJoint) }, [loaded, focusSelected, selectedJoint])
   return (
     <div
       ref={surface}
