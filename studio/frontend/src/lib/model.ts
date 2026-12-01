@@ -38,6 +38,9 @@ export interface Reading {
 }
 
 export interface DebugState {
+  calibration_checkpoint: boolean
+  reference_prepared: boolean
+  imu_calibration: { upright: boolean; forward: boolean; left: boolean; complete: boolean }
   calibration_temporary: boolean
   active: boolean
   simulated: boolean

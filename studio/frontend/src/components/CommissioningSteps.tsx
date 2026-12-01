@@ -14,7 +14,8 @@ import { POSITION_MIN_TICKS, POSITION_MAX_TICKS } from '@/lib/calibration'
 import type { DebugSession } from '@/lib/session'
 
 interface StepProps { session: DebugSession; driver?: string }
-export function ReferenceCapture({ session, driver = 'feetech1910' }: StepProps) {
+interface ReferenceCaptureProps extends StepProps { started?: boolean; start?: () => void }
+export function ReferenceCapture({ session, driver = 'feetech1910', started = true, start }: ReferenceCaptureProps) {
   const { state, busy, run, fresh } = session
   const { act, confirm } = useFeedback()
   const xl330 = driver === 'xl330'
@@ -23,13 +24,17 @@ export function ReferenceCapture({ session, driver = 'feetech1910' }: StepProps)
     <Panel title={xl330 ? 'XL330 使用预设零位' : '设置标准零点'} description={xl330 ? '无需在此校准零位，可直接点击下一步。方向和限位仍可在下一步修改。' : '扶稳鸭子，按模型摆正并保持静止至少一秒。方向和限位将在下一步设置。'}>
       <FieldGroup>
         <p className="text-sm text-muted-foreground">{xl330 ? '沿用原版的固定零位及膝盖偏移，本步骤不修改舵机偏移。' : '进入本轮标定后使用临时中位摆姿，确认方向后建立模型零位；完成时将偏移与限位持久写入舵机，主控仅记录方向与初始化状态。'}</p>
+        {!xl330 && !started && <Button disabled={!state || busy} onClick={start}>开始标定</Button>}
+        {(xl330 || started) && <>
         <Button disabled={xl330 || !state?.active || busy || !fresh || state.readings.filter(r => r.ticks != null && !r.error).length !== 15}
           onClick={async () => {
-            if (await confirm('暂存当前标准零点？', '请确认实物与模型姿态一致且已经静止。重新采集会清除本次方向和限位标定，本轮修改将在最后完成标定时统一写入配置。'))
-              await act(() => run('reference_capture'), '标准零点已暂存，可以逐关节确认方向与限位')
+            if (await confirm('暂存当前标准零点？', '请确认实物与模型姿态一致且已经静止。重新采集会清除本次方向和限位标定。此步骤会保存至设备检查点，完成标定时统一写入舵机。'))
+              await act(() => run('reference_capture'), '标准零点进度已保存，可以逐关节确认方向与限位')
           }}>暂存当前姿态为零点</Button>
-        {!xl330 && state?.reference_ticks && <Badge variant="secondary">15 个标准位置已暂存在本轮会话</Badge>}
+        {!xl330 && state?.reference_ticks && <Badge variant="secondary">15 个标准位置已保存至设备检查点</Badge>}
         <small className="text-muted-foreground">尚未确认方向与限位时，只允许跟随手动摆姿，不开放目标位置和归位运动。</small>
+        </>}
+        {!xl330 && !started && <small className="text-muted-foreground">扶稳鸭子后点击开始：准备临时中位并启用柔顺跟随。进入页面不会改变关节输出。</small>}
       </FieldGroup>
     </Panel>
   </div>

@@ -1,4 +1,4 @@
-//! Host decoder for imu_to_dxl firmware-1.0.0, not the original Protocol 2 board.
+//! Host decoder for imu_to_dxl firmware 1.0/1.1, not the original Protocol 2 board.
 use std::time::{Duration, Instant};
 
 use super::fail;
@@ -9,7 +9,21 @@ use crate::sflp::{SflpDecoder, half};
 pub const IMU_ID: u8 = 200;
 pub const MAX_SAMPLE_AGE: Duration = Duration::from_millis(100);
 
-/// The 96-byte diagnostic map in firmware-1.0.0 (address 90, revision 1).
+pub(super) fn validate_identity(identity: &[u8]) -> Result<()> {
+    //Compatible: firmware 1.0 and 1.1 share the little-endian model and revision-1 map.
+    if identity.len() != 10
+        || identity[0] != 1
+        || !matches!(identity[1], 0 | 1)
+        || identity[2..6] != [0, 0x44, 0x4d, IMU_ID]
+    {
+        return Err(fail(format!(
+            "expected 10-byte imu_to_dxl firmware 1.0/1.1 identity, little-endian model 0x4D44, ID 200; got {identity:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// The 96-byte diagnostic map in firmware 1.0/1.1 (address 90, revision 1).
 #[derive(Debug, Clone, Copy)]
 pub struct ImuDiagnostics {
     pub gyro_age_ms: u32,

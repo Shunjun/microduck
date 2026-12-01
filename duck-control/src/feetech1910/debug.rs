@@ -294,9 +294,7 @@ impl crate::RobotIo for CommissioningIo {
 
 pub fn read_imu<B: RegisterBus>(bus: &mut B) -> Result<crate::servo_debug::ImuReading> {
     let id = super::imu::IMU_ID;
-    if bus.read(id, 0, 10)?.get(..6) != Some(&[1, 0, 0, 0x44, 0x4d, id]) {
-        return Err(error("IMU firmware 1.0 identity mismatch"));
-    }
+    super::imu::validate_identity(&bus.read(id, 0, 10)?)?;
     let raw = bus.read(id, 56, 15)?;
     let diag = super::imu::ImuDiagnostics::parse(&bus.read(id, 90, 96)?)?;
     if !diag.fresh() {

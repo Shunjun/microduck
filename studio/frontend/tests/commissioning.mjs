@@ -130,21 +130,24 @@ test('debug session switch exits the session rather than merely unloading', asyn
   assert.deepEqual(calls.map(c => c[0]), ['exit'])
   calls.length = 0
   await setDebugEnabled(true, true, 20, { run, started: () => calls.push(['started']) })
-  assert.deepEqual(calls.map(c => c[0]), ['enter', 'reference_prepare', 'mode', 'started'])
-  assert.deepEqual(calls[2][1], { mode: 'follow', p: 20 })
+  assert.deepEqual(calls.map(c => c[0]), ['enter', 'started'])
   calls.length = 0
-  await assert.rejects(setDebugEnabled(true, true, 20, { run: async op => { calls.push(op); if (op === 'reference_prepare') throw Error('failed') } }), /failed/)
-  assert.deepEqual(calls, ['enter', 'reference_prepare'])
+  await setDebugEnabled(true, true, 20, { run: async op => calls.push(op) })
+  assert.deepEqual(calls, ['enter'])
 })
 test('resume comes from the robot temporary draft, not a previous browser step', async () => {
   const { resumeCalibrationStep } = await import('../src/lib/commissioning.ts')
-  const state = { active: true, calibration_temporary: true, reference_ticks: null, joint_calibrated: Array(15).fill(false), imu_mount: null, imu_candidate: null }
+  const state = { active: true, calibration_temporary: true, calibration_checkpoint: true, reference_ticks: null, joint_calibrated: Array(15).fill(false), imu_mount: null, imu_candidate: null }
   assert.equal(resumeCalibrationStep(state), 1)
   assert.equal(resumeCalibrationStep({...state, reference_ticks:Array(15).fill(2048)}), 2)
   assert.equal(resumeCalibrationStep({...state, reference_ticks:Array(15).fill(2048), joint_calibrated:Array(15).fill(true)}), 3)
   assert.equal(resumeCalibrationStep({...state, reference_ticks:Array(15).fill(2048), joint_calibrated:Array(15).fill(true), imu_mount:[1,0,0,0]}), 4)
-  assert.equal(resumeCalibrationStep({...state, active:false}), 0)
-  assert.equal(resumeCalibrationStep({...state, calibration_temporary:false}), 0)
+  assert.equal(resumeCalibrationStep({...state, active:false}), 1)
+  assert.equal(resumeCalibrationStep({...state, active:false, reference_ticks:Array(15).fill(2048), joint_calibrated:Array(15).fill(true), imu_mount:[1,0,0,0]}), 4)
+  assert.equal(resumeCalibrationStep({...state, reference_ticks:Array(15).fill(2048), joint_calibrated:Array(15).fill(true), imu_mount:[1,0,0,0], imu_calibration:{upright:true,forward:false,left:false,complete:false}}), 3)
+  assert.equal(resumeCalibrationStep({...state, imu_mount:[1,0,0,0]}), 1)
+  assert.equal(resumeCalibrationStep(state, false), 0)
+  assert.equal(resumeCalibrationStep({...state, calibration_temporary:false}), 1)
 })
 
 
@@ -202,5 +205,42 @@ test('reopening XL330 commissioning skips zero preparation', async () => {
   const { setDebugEnabled } = await import('../src/lib/commissioning.ts')
   const calls = []
   await setDebugEnabled(true, true, 20, { prepareZero:false, run:async (op) => calls.push(op) })
-  assert.deepEqual(calls, ['enter','mode'])
+  assert.deepEqual(calls, ['enter'])
+})
+
+
+test('pose capture maps upright, forward and left without supplying guessed mount axes', async () => {
+  const { captureImuPose, levelSavedImu } = await import('../src/lib/commissioning.ts')
+  const calls = []
+  const run = async (op, fields) => { calls.push([op, fields]); return { imu_calibration:{ complete:op === 'imu_pose_capture' && fields.pose === 'left' } } }
+  assert.equal((await captureImuPose(run, 'upright')).imu_calibration.complete, false)
+  await captureImuPose(run, 'forward')
+  assert.equal((await captureImuPose(run, 'left')).imu_calibration.complete, true)
+  await levelSavedImu(run)
+  assert.deepEqual(calls, [['imu_pose_capture',{pose:'upright'}], ['imu_pose_capture',{pose:'forward'}], ['imu_pose_capture',{pose:'left'}], ['imu_capture',undefined], ['imu_save',undefined]])
+})
+
+
+test('serial Next only probes while explicit Start prepares before following', async () => {
+  const { startZeroCalibration, verifySerialStep } = await import('../src/lib/commissioning.ts')
+  const calls = []
+  const state = { active:false, p:12, readings:[{ticks:2048,error:null}], reference_ticks:null, joint_calibrated:Array(15).fill(false), imu_mount:[1,0,0,0], imu_candidate:null }
+  const run = async (op, fields) => { calls.push([op,fields]); return state }
+  assert.equal((await verifySerialStep(run)).step, 1)
+  assert.deepEqual(calls, [['probe',undefined]])
+  calls.length = 0
+  await startZeroCalibration(run, state)
+  assert.deepEqual(calls, [['enter',undefined],['reference_prepare',undefined],['mode',{mode:'follow',p:12}]])
+  calls.length = 0
+  await startZeroCalibration(run, {...state,active:true})
+  assert.deepEqual(calls.map(c=>c[0]), ['reference_prepare','mode'])
+  await assert.rejects(verifySerialStep(async () => ({...state,readings:[]})), /没有读到有效舵机/)
+})
+
+
+test('an unfinished IMU retake is incomplete even when an older saved mount exists', async () => {
+  const { reusableImu } = await import('../src/lib/calibration.ts')
+  const state = { imu_candidate:null, imu_mount:[1,0,0,0], imu_calibration:{upright:true,forward:false,left:false,complete:false} }
+  assert.equal(reusableImu(state), false)
+  assert.equal(reusableImu({...state,imu_calibration:{upright:true,forward:true,left:true,complete:true}}), true)
 })

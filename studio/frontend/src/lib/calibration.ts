@@ -31,6 +31,7 @@ export function reusablePose(state: DebugState) {
 export function reusableImu(state: DebugState) {
   const mount = state.imu_mount
   return (
+    !(state.imu_calibration?.upright && !state.imu_calibration.complete) &&
     !state.imu_candidate &&
     !!mount &&
     mount.length === 4 &&

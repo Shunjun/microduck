@@ -144,6 +144,7 @@ impl Controller {
                 .remove(key);
         }
         self.status.calibration_temporary = true;
+        self.status.reference_prepared = false;
         self.draft = Some(draft::Draft {
             document: document.clone(),
             restore,
@@ -152,7 +153,7 @@ impl Controller {
         self.status.joint_calibrated = [false; NUM_JOINTS];
         self.status.mirrored = [false; NUM_JOINTS];
         self.status.candidate = None;
-        // RAM-only offsets and a volatile draft; Finish is the sole disk commit.
+        // RAM-only offsets plus a saved draft; Finish alone commits the completed profile.
         self.persist_centered(path, io, joints, document, true)?;
         let observed = self.positions()?;
         if has_offsets {
@@ -167,6 +168,7 @@ impl Controller {
         }
         tracing::info!(target: "servo_debug_diagnostic", ids = ?JOINT_IDS, positions = ?observed,
             "Measured positions after temporary midpoint preparation");
+        self.status.reference_prepared = true;
         Ok(())
     }
     fn stable_reference(&self) -> Result<[i32; NUM_JOINTS], String> {
@@ -624,6 +626,8 @@ mod tests {
     #[test]
     fn first_pose_can_be_followed_and_saved_before_any_direction_or_limit() {
         let (_dir, h, mut c, mut io) = prepare();
+        c.execute(&h.path, &mut io, Request::ReferencePrepare)
+            .unwrap();
         c.execute(
             &h.path,
             &mut io,
@@ -751,6 +755,8 @@ mod tests {
     #[test]
     fn zero_follow_output_means_verified_unload_not_an_ambiguous_zero_register() {
         let (_dir, h, mut c, mut io) = prepare();
+        c.execute(&h.path, &mut io, Request::ReferencePrepare)
+            .unwrap();
         c.execute(
             &h.path,
             &mut io,
@@ -780,6 +786,8 @@ mod tests {
     #[test]
     fn live_follow_output_slider_keeps_the_snapshot_for_exit() {
         let (_dir, h, mut c, mut io) = prepare();
+        c.execute(&h.path, &mut io, Request::ReferencePrepare)
+            .unwrap();
         c.execute(
             &h.path,
             &mut io,

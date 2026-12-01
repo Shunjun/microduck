@@ -42,19 +42,20 @@ export function DebugToolbar({ session, commissioning = false, started, driver =
       <Switch id={id} checked={!!state?.active} disabled={busy || changing || !state}
         onCheckedChange={async enabled => {
           if (!(await confirm(enabled ? '开启调试模式？' : '关闭调试模式？', enabled
-            ? commissioning ? driver === 'xl330' ? '请先扶稳鸭子。沿用预设零位并进入标定调试。' : '请先扶稳鸭子。将重置全部临时中位与本轮进度，再开启柔顺跟随。' : '请先扶稳鸭子。进入调试会暂停正常运动并卸力。'
-            : state?.calibration_temporary ? '将卸力并取消本轮未完成标定，恢复原偏移；原配置文件不变。' : '关节将卸力并退出调试会话，运动需要另行启用。'))) return
+            ? '请先扶稳鸭子。进入调试会暂停正常运动并卸力，恢复已保存进度。'
+            : state?.calibration_temporary ? '将卸力并退出调试，已保存的标定进度会保留。' : '关节将卸力并退出调试会话，运动需要另行启用。'))) return
           setChanging(true)
-          try { await act(() => setDebugEnabled(enabled, commissioning, state?.p ?? 20, { run, started, prepareZero: driver !== 'xl330' }), enabled ? '调试模式已开启' : '调试模式已关闭') }
+          try { await act(() => setDebugEnabled(enabled, commissioning, state?.p ?? 20, { run, started }), enabled ? '调试模式已开启' : '调试模式已关闭') }
           finally { setChanging(false) }
         }} />
     </Field>
     <Badge variant="secondary">{state?.simulated ? '模拟设备 · ' : ''}{state?.active ? commissioning ? '标定中' : '已开启' : '已关闭'}</Badge>
-    <Modes session={session} />
+    <Modes session={session} needsReference={commissioning && driver !== 'xl330' && !!state?.calibration_required && !state.reference_ticks} />
   </div>
 }
 
-function Modes({ session }: SessionProps) {
+interface ModesProps extends SessionProps { needsReference?: boolean }
+function Modes({ session, needsReference = false }: ModesProps) {
   const { state, busy, run } = session
   const [draft, setDraft] = useState<string | null>(null)
   const value = draft ?? String(state?.p ?? 20)
@@ -68,7 +69,7 @@ function Modes({ session }: SessionProps) {
       disabled={!state?.active || busy} value={state?.mode || 'off'}
       onValueChange={v => { if (v === 'off' || v === 'hold' || v === 'follow') void change(v) }}>
       {Object.entries(modes).map(([mode, label]) => <ToggleGroupItem key={mode} value={mode}
-        disabled={mode === 'hold' && !state?.settings.every(jointLimits)}>{label}</ToggleGroupItem>)}
+        disabled={mode !== 'off' && ((needsReference && !state?.reference_prepared) || (mode === 'hold' && !state?.settings.every(jointLimits)))}>{label}</ToggleGroupItem>)}
     </ToggleGroup>
     <form onSubmit={event => {
       event.preventDefault()
@@ -449,69 +450,7 @@ export function CalibrationPose({ session, saved }: SessionProps & { saved?: () 
     </div>
   )
 }
-export function ImuCalibration({ session, saved }: SessionProps & { saved?: () => void }) {
-  const { state, busy, run } = session
-  const [mount, setMount] = useState<string | null>(null)
-  const { act, confirm } = useFeedback()
-  return (
-    <Panel
-      title="身体 IMU · 单独标定"
-      description="让小鸭直立在桌面上，保持静止至少 2 秒。静态校准只能修正倾斜，安装前向需由你确认。"
-    >
-      <FieldGroup>
-        <p className="text-sm">
-          {state?.imu_error ||
-            (state?.imu
-              ? '身体 IMU 在线 · gyro ' +
-                state.imu.gyro.map((v) => v.toFixed(3)).join(' / ') +
-                ' rad/s'
-              : '等待身体 IMU 数据')}
-        </p>
-        <TextField
-          label="已确认的安装四元数 [w,x,y,z]"
-          value={mount ?? (state?.imu_mount ? JSON.stringify(state.imu_mount) : '')}
-          onChange={(e) => setMount(e.target.value)}
-          placeholder="填写已确认的安装方向"
-        />
-        <div className="flex flex-wrap gap-2">
-          <Button
-            disabled={!state?.active || busy}
-            onClick={() =>
-              act(async () => {
-                const raw = mount ?? (state?.imu_mount ? JSON.stringify(state.imu_mount) : '')
-                if (!raw.trim()) throw Error('请输入已确认的安装四元数')
-                const q = JSON.parse(raw)
-                if (!Array.isArray(q) || q.length !== 4 || !q.every(Number.isFinite))
-                  throw Error('安装四元数须包含四个有限数')
-                await run('imu_capture', { mount: q })
-              }, '身体 IMU 已采集，等待独立保存')
-            }
-          >
-            采集身体 IMU
-          </Button>
-          <Button
-            variant="outline"
-            disabled={!state?.active || busy || !state.imu_candidate}
-            onClick={async () => {
-              if (
-                await confirm(
-                  '独立保存身体 IMU 标定？',
-                  '只写入身体 IMU 的安装校正值，并保留舵机零位。',
-                )
-              )
-                if (await act(() => run('imu_save'), '身体 IMU 标定已保存')) {
-                  setMount(null)
-                  saved?.()
-                }
-            }}
-          >
-            保存身体 IMU
-          </Button>
-        </div>
-      </FieldGroup>
-    </Panel>
-  )
-}
+export { ImuCalibration } from './ImuCalibration'
 export function DebugNotices({ session }: SessionProps) {
   return (
     <>

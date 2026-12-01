@@ -333,7 +333,9 @@ mod tests {
 
 /// Only metadata is authoritative on the host after device-backed commissioning.
 pub(crate) fn initialized(path: &Path) -> bool {
-    if crate::servo_debug::transaction::pending(path) {
+    if crate::servo_debug::transaction::pending(path)
+        || crate::servo_debug::checkpoint::pending(path)
+    {
         return false;
     }
     std::fs::read(path)

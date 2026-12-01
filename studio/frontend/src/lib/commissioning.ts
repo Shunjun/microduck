@@ -96,22 +96,40 @@ export async function startReferenceStep({ enter, prepare, follow, advance }: Re
 interface DebugSwitchActions {
   run: (op: string, fields?: Record<string, unknown>) => Promise<unknown>
   started?: () => void
-  prepareZero?: boolean
 }
-export async function setDebugEnabled(enabled: boolean, commissioning: boolean, p: number, { run, started, prepareZero = true }: DebugSwitchActions) {
-  if (!enabled) { await run('exit'); return }
-  await run('enter')
-  if (commissioning) {
-    if (prepareZero) await run('reference_prepare')
-    await run('mode', { mode: 'follow', p })
-  }
-  started?.()
+export async function setDebugEnabled(enabled: boolean, _commissioning: boolean, _p: number, { run, started }: DebugSwitchActions) {
+  await run(enabled ? 'enter' : 'exit')
+  if (enabled) started?.()
 }
-export function resumeCalibrationStep(state: DebugState | null) {
-  if (!state?.active || !state.calibration_temporary) return 0
-  if (!state.reference_ticks) return 1
+export function resumeCalibrationStep(state: DebugState | null, serialVerified = true, presetZero = false) {
+  if (!serialVerified || !state) return 0
+  if (!presetZero && !state.reference_ticks) return 1
   if (!guidedJointsReady(state)) return 2
   const mount = state.imu_mount
-  if (state.imu_candidate || !mount || mount.length !== 4 || !mount.every(Number.isFinite) || Math.abs(mount.reduce((sum, x) => sum + x*x, 0) - 1) > 1e-6) return 3
+  if ((state.imu_calibration?.upright && !state.imu_calibration.complete) || state.imu_candidate || !mount || mount.length !== 4 || !mount.every(Number.isFinite) || Math.abs(mount.reduce((sum, x) => sum + x*x, 0) - 1) > 1e-6) return 3
   return 4
+}
+
+export type ImuPose = 'upright' | 'forward' | 'left'
+type CalibrationRun = (op: string, fields?: Record<string, unknown>) => Promise<DebugState>
+export function captureImuPose(run: CalibrationRun, pose: ImuPose) {
+  return run('imu_pose_capture', { pose })
+}
+export async function levelSavedImu(run: CalibrationRun) {
+  await run('imu_capture')
+  return run('imu_save')
+}
+
+export async function startZeroCalibration(run: CalibrationRun, state: DebugState | null) {
+  await startReferenceStep({
+    enter: state?.active ? undefined : () => run('enter'),
+    prepare: () => run('reference_prepare'),
+    follow: () => run('mode', { mode: 'follow', p: state?.p ?? 20 }),
+    advance: () => {},
+  })
+}
+export async function verifySerialStep(run: CalibrationRun, presetZero = false) {
+  const state = await run('probe')
+  if (!servoResponseCount(state)) throw Error('当前串口没有读到有效舵机，请检查连接')
+  return { state, step: resumeCalibrationStep(state, true, presetZero) }
 }

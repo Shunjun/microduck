@@ -1,4 +1,4 @@
-//! Volatile commissioning transaction. Only Finish may replace the operator's file.
+//! Saved commissioning draft. Only Finish replaces the completed operator profile.
 use super::*;
 
 pub(super) struct Draft {
@@ -45,8 +45,10 @@ impl Controller {
     ) -> Result<(), String> {
         if let Some(draft) = &mut self.draft {
             doc["commissioning_pending"] = json!(true);
+            checkpoint::save(path, &doc)?;
             draft.document = doc;
-            self.status.saved = None;
+            self.status.calibration_checkpoint = true;
+            self.status.saved = Some(checkpoint::path(path).display().to_string());
             Ok(())
         } else {
             if doc["servo_calibration_storage"] == "device-v1" {
@@ -105,7 +107,18 @@ impl Controller {
         // Recover before requiring a readable normal position frame, even when
         // ordinary maintenance had no in-memory draft.
         let had_transaction = transaction::pending(path);
+        let completed = transaction::committed(path)?;
         transaction::recover(path, io)?;
+        if completed {
+            self.draft = None;
+            self.status = Status::from_profile(
+                path,
+                self.status.simulated,
+                !crate::hardware::initialized(path),
+            );
+            self.last_read = None;
+            return Ok(());
+        }
         if self.draft.is_none() && had_transaction {
             let snapshot = io.calibration_snapshot().map_err(|e| e.to_string())?;
             let doc = crate::hardware::hydrate_document(calibration_document(path)?, &snapshot)
@@ -125,7 +138,9 @@ impl Controller {
             self.status = Status::from_profile(path, simulated, required);
             // The bus now requires explicit offsets even when the original file
             // omitted them. Keep observed restored values for a safe next Enter.
-            self.status.settings = restore;
+            if !self.status.calibration_checkpoint {
+                self.status.settings = restore;
+            }
             self.draft = None;
             self.last_read = None;
         }
@@ -140,6 +155,52 @@ mod tests {
         FakeIo,
         safety::{Safety, SafetyConfig},
     };
+    #[test]
+    fn saved_reference_survives_restart_without_automatically_enabling_or_repreparing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.json");
+        std::fs::write(&path, r#"{"imu_mount":[0.5,0.5,0.5,0.5]}"#).unwrap();
+        let h = Hub::new(path.clone(), true, true);
+        let mut c = Controller::new(&h);
+        let mut io = Safety::new(FakeIo::new(), SafetyConfig::default());
+        c.execute(&path, &mut io, Request::Enter).unwrap();
+        c.execute(&path, &mut io, Request::ReferencePrepare)
+            .unwrap();
+        let now = Instant::now();
+        c.samples = (0..10)
+            .map(|i| {
+                (
+                    now - Duration::from_millis(1000 - i * 100),
+                    [2048; NUM_JOINTS],
+                )
+            })
+            .collect();
+        c.execute(&path, &mut io, Request::ReferenceCapture)
+            .unwrap();
+        let saved = c.status.settings;
+        // A fresh process sees persisted progress without opening the bus or enabling debug.
+        let reopened = Hub::new(path.clone(), true, true);
+        let mut restored = Controller::new(&reopened);
+        assert_eq!(restored.status.reference_ticks, Some([2048; NUM_JOINTS]));
+        assert!(!restored.status.active);
+        assert_eq!(restored.status.mode, Mode::Off);
+        let mut new_io = Safety::new(FakeIo::new(), SafetyConfig::default());
+        restored
+            .execute(&path, &mut new_io, Request::Enter)
+            .unwrap();
+        assert_eq!(restored.status.settings, saved);
+        assert_eq!(restored.status.mode, Mode::Off);
+        assert!(
+            new_io
+                .servo_debug(&DeviceOp::Read)
+                .unwrap()
+                .iter()
+                .all(|r| r.torque == Some(false))
+        );
+        restored.execute(&path, &mut new_io, Request::Exit).unwrap();
+        let again = Controller::new(&Hub::new(path, true, true));
+        assert_eq!(again.status.reference_ticks, Some([2048; NUM_JOINTS]));
+    }
     #[test]
     fn releasing_bus_restores_original_offsets_and_never_creates_a_profile() {
         let dir = tempfile::tempdir().unwrap();
@@ -161,15 +222,56 @@ mod tests {
                 .all(|r| r.offset_ticks == Some(0) && r.torque == Some(false))
         );
         assert!(c.draft.is_none());
+        assert!(c.status.calibration_checkpoint);
+        c.execute(&h.path, &mut io, Request::Enter).unwrap();
         assert!(
             c.status.settings.iter().all(|j| j.offset_ticks == Some(0)),
-            "re-entry must not try removing a backend-required offset"
+            "unconfirmed temporary offsets must not be resumed"
         );
-        c.execute(&h.path, &mut io, Request::Enter).unwrap();
+        assert!(!c.status.reference_prepared);
         c.execute(&h.path, &mut io, Request::ReferencePrepare)
             .unwrap();
         assert_eq!(c.positions().unwrap(), [2048; NUM_JOINTS]);
         assert!(!h.path.exists());
+    }
+    #[test]
+    fn exit_after_completed_cleanup_recovers_normal_runtime_without_restoring_old_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = Hub::new(dir.path().join("profile.json"), true, true);
+        let mut c = Controller::new(&h);
+        let mut io = Safety::new(FakeIo::new(), SafetyConfig::default());
+        c.execute(&h.path, &mut io, Request::Enter).unwrap();
+        c.execute(&h.path, &mut io, Request::ReferencePrepare)
+            .unwrap();
+        let mut joints = duck_control::servo_debug::SimDevice::default().joints;
+        for joint in &mut joints {
+            joint.offset_ticks = Some(100);
+        }
+        let mut doc = c.settings_document(&h.path, &joints).unwrap();
+        doc["imu_mount"] = json!([1, 0, 0, 0]);
+        doc["speed_rad_s_per_unit"] = json!(0.01);
+        doc["current_ma_per_unit"] = json!(0.1);
+        c.persist_centered(&h.path, &mut io, joints, doc, true)
+            .unwrap();
+        std::fs::remove_file(checkpoint::path(&h.path)).unwrap();
+        std::fs::create_dir(checkpoint::path(&h.path)).unwrap();
+        assert!(c.execute(&h.path, &mut io, Request::Finish).is_err());
+        assert!(transaction::committed(&h.path).unwrap());
+        let completed = io.calibration_snapshot().unwrap();
+        std::fs::remove_dir(checkpoint::path(&h.path)).unwrap();
+        let (reply, mut rx) = oneshot::channel();
+        h.queue.lock().unwrap().push_back(Pending {
+            request: Request::Exit,
+            reply,
+            until: Instant::now() + Duration::from_secs(5),
+        });
+        c.tick(&h, &mut io, true);
+        assert!(rx.try_recv().unwrap().is_ok());
+        assert!(!h.bootstrap.load(Ordering::Acquire));
+        assert!(h.reopen.load(Ordering::Acquire));
+        assert!(!c.status.calibration_required);
+        assert!(!c.status.active);
+        assert_eq!(io.calibration_snapshot().unwrap(), completed);
     }
     #[test]
     fn finish_is_the_only_commit_and_preserves_annotations() {
