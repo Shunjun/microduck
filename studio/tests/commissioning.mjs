@@ -59,7 +59,7 @@ async function start(extra = []) {
     catch { connection.destroy(); return false; }
   }, 'fake IPC socket never appeared');
   socket.on('data', data);
-  await call('hello', { api_version: 84, client: 'studio-commissioning-test' });
+  await call('hello', { api_version: 85, client: 'studio-commissioning-test' });
 }
 function ctl(args) {
   const r = spawnSync(fileURLToPath(new URL('../../target/debug/robotctl', import.meta.url)), ['--robot-socket', socketPath, ...args], { encoding:'utf8', timeout:15000 });
@@ -112,7 +112,9 @@ try {
   repeated = await debug('reference_prepare');
   // Restore this simulator joint to its standard-pose coordinate for the capture fixture.
   await debug('simulate_position', { id: 13, ticks: scan.readings.find(r => r.id === 13).ticks });
-  await debug('settings', { joints: repeated.settings.map(j => ({ ...j, direction: 1, min_ticks: 0, max_ticks: 4095 })) }); // Explicit simulator fixture, never real mechanical limits.
+  // Leave headroom for the later midpoint adjustment: shifting a full 0..4095
+  // interval would create invalid EEPROM endpoints. Simulator fixture only.
+  await debug('settings', { joints: repeated.settings.map(j => ({ ...j, direction: 1, min_ticks: 500, max_ticks: 3500 })) });
   await assert.rejects(debug('finish'), /calibration|missing|invalid|field/i);
   // Stationary capture deliberately needs a real sampling window, rather than synthetic timestamps.
   await pause(2200);
@@ -146,7 +148,13 @@ try {
   await until(async () => !(await call('robot.hardware')).calibration_required, 'normal state did not resume');
   const committed = JSON.parse(await readFile(calibration, 'utf8'));
   assert.equal(committed.commissioning_pending, undefined);
-  assert.deepEqual(committed.joints, adjusted.joints);
+  assert.equal(committed.servo_calibration_storage, 'device-v1');
+  assert.equal(committed.initialized, true);
+  assert.equal(committed.servo_driver, 'feetech1910');
+  assert.equal(committed.servo_identity.length, 15);
+  assert.deepEqual(committed.joints, adjusted.joints.map(({ id, direction }) => ({ id, direction })),
+    'completed host metadata must not retain encoder zero, offset or limits');
+  assert.equal(committed.commissioning_reference_ticks, undefined);
   await stop(); await start();
   assert.equal((await call('robot.hardware')).calibration_required, false, 'only completed calibration survives restart');
   await stop();
