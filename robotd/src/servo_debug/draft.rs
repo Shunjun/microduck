@@ -67,6 +67,7 @@ impl Controller {
                 );
                 for key in [
                     "commissioning_reference_ticks",
+                    "commissioning_reference_angles",
                     "commissioning_midpoint_prepared",
                 ] {
                     doc.as_object_mut()

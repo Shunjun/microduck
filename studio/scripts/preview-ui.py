@@ -74,7 +74,8 @@ class Device:
                      joint_calibrated=[False]*15, mirrored=[False]*15)
             for r in s["readings"]:
                 r["ticks"] = 2048
-        elif op == "reference_capture":
+        elif op in ("reference_capture", "zero_reference_capture"):
+            s["reference"] = [0.0]*15 if op == "zero_reference_capture" else HOME
             s["reference_ticks"] = [r["ticks"] for r in s["readings"]]
         elif op == "simulate_position":
             s["readings"][IDS.index(body["id"])]["ticks"] = body["ticks"]
@@ -124,6 +125,23 @@ class Device:
             # Complete this fake target immediately; every other joint keeps its own state.
             reading["ticks"] = ticks
             joint.update(mode="hold", target_ticks=None)
+        elif op == "return_zero":
+            captured = s["reference_ticks"] if all(abs(a) < 1e-9 for a in s["reference"]) else None
+            goals = [setting["zero_ticks"] if setting["zero_ticks"] is not None else captured[i] if captured else None
+                     for i, setting in enumerate(s["settings"])]
+            if any(goal is None for goal in goals) or any(j["mode"] == "off" for j in s["joint_states"]):
+                raise ValueError("先采集模型零位并启用保持或跟随")
+            for joint, reading, target in zip(s["joint_states"], s["readings"], goals):
+                reading["ticks"] = target
+                joint["target_ticks"] = target
+        elif op == "home":
+            for i, (joint, reading, setting) in enumerate(zip(s["joint_states"], s["readings"], s["settings"])):
+                if joint["mode"] != "off" and setting["zero_ticks"] is not None and setting["direction"]:
+                    target = round(setting["zero_ticks"] + HOME[i]*setting["direction"]*4096/math.tau)
+                    if not setting["min_ticks"] <= target <= setting["max_ticks"]:
+                        raise ValueError("标准站姿超出此关节限位")
+                    reading["ticks"] = target
+                    joint["target_ticks"] = target
         elif op == "joint_calibration":
             i = IDS.index(body["id"])
             direction = body.get("direction", 1)
@@ -135,7 +153,7 @@ class Device:
                 else:
                     base = original_base
                     lo, hi = ref-(body["max_ticks"]-base), ref-(body["min_ticks"]-base)
-                zero = round(ref-HOME[j]*direction*4096/math.tau)
+                zero = round(ref-s["reference"][j]*direction*4096/math.tau)
                 # Match the proposed fixed-center coordinate, without touching hardware.
                 shift = 2048-zero if self.driver == "feetech1910" else 0
                 s["settings"][j].update(direction=direction, zero_ticks=zero+shift,

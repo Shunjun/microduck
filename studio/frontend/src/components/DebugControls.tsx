@@ -20,6 +20,7 @@ import type { Joint, DebugState } from '@/lib/model'
 import { labels, jointDisplayOrder } from '@/lib/motion'
 import { PoseView } from './PoseView'
 import { JointModeControl } from './JointModeControl'
+import { JointAngleMove } from './JointAngleMove'
 import { canEditZero, jointLimits, POSITION_MIN_TICKS, POSITION_MAX_TICKS } from '@/lib/calibration'
 import { referenceOffsetDegrees, debugModeRequest, setDebugEnabled, jointMotionProblem, uniformJointMode, applyDebugGain } from '@/lib/commissioning'
 
@@ -37,6 +38,20 @@ export function DebugToolbar({ session, commissioning = false, started, driver =
   const { act, confirm } = useFeedback()
   const id = useId()
   const [changing, setChanging] = useState(false)
+  const capturedZero = state?.reference_ticks && state.reference.every(angle => Math.abs(angle) < 1e-9)
+    ? state.reference_ticks : null
+  const zeroReady = state?.settings.length === 15 && state.settings.every((j, index) =>
+    Number.isInteger(j.zero_ticks) || (capturedZero && Number.isInteger(capturedZero[index])))
+  const zeroProblem = !state?.active ? '请先开启调试模式'
+    : !zeroReady ? '请先采集模型零位'
+    : state.joint_states.some(j => j.mode === 'off') ? '请先启用所有关节的保持或跟随'
+    : state.joint_states.some(j => j.mode === 'moving') ? '请等待当前运动完成'
+    : !session.fresh ? '等待新鲜关节回读' : null
+  const homeProblem = !state?.active ? '请先开启调试模式'
+    : !state.settings.every(j => jointLimits(j) && j.zero_ticks != null) ? '请先完成所有关节的零位、方向与限位'
+    : state.joint_states.some(j => j.mode === 'off') ? '请先启用所有关节的保持或跟随'
+    : state.joint_states.some(j => j.mode === 'moving') ? '请等待当前运动完成'
+    : !session.fresh ? '等待新鲜关节回读' : null
   return <div className="flex flex-wrap items-center gap-3">
     <Field orientation="horizontal" className="w-auto">
       <FieldLabel htmlFor={id}>调试模式</FieldLabel>
@@ -51,6 +66,18 @@ export function DebugToolbar({ session, commissioning = false, started, driver =
         }} />
     </Field>
     <Badge variant="secondary">{state?.simulated ? '模拟设备 · ' : ''}{state?.active ? commissioning ? '标定中' : '已开启' : '已关闭'}</Badge>
+    <Button size="sm" variant="outline" title={zeroProblem ?? undefined}
+      disabled={busy || !!zeroProblem}
+      onClick={async () => {
+        if (await confirm('回到模型 0 位？', '所有关节将前往已标定的模型零位，不要求先设置方向和机械限位。请扶稳鸭子，并确认关节活动空间。'))
+          await act(() => run('return_zero'), '零位请求已发送')
+      }}>回到 0 位</Button>
+    <Button size="sm" variant="outline" title={homeProblem ?? undefined}
+      disabled={busy || !!homeProblem}
+      onClick={async () => {
+        if (await confirm('回到标准站姿？', '各关节将前往 RL 标准站姿的预设角度。请扶稳鸭子，并确认关节活动空间。'))
+          await act(() => run('home'), '标准站姿请求已发送')
+      }}>回到标准站姿</Button>
     <Modes session={session} needsReference={commissioning && driver !== 'xl330' && !!state?.calibration_required && !state.reference_ticks} />
   </div>
 }
@@ -144,6 +171,7 @@ export function JointTable({ session, selected, onSelect, edit = true, applied }
             {[
               '关节 / ID',
               '编码器',
+              '目标角度（模型 0°）',
               '运行模式 / 扭矩',
               'P',
               '输出上限',
@@ -181,10 +209,11 @@ export function JointTable({ session, selected, onSelect, edit = true, applied }
                   {state.reference_ticks && <small className="block text-xs text-muted-foreground">
                     {referenceOffsetDegrees(r?.ticks, state.reference_ticks[i], joint.direction) == null
                       ? '已记录零点 · 方向待确认'
-                      : referenceOffsetDegrees(r?.ticks, state.reference_ticks[i], joint.direction)!.toFixed(2) + '° · 相对标准姿态'}
+                      : referenceOffsetDegrees(r?.ticks, state.reference_ticks[i], joint.direction)!.toFixed(2) + '° · 相对采集姿态'}
                   </small>}
                   {!state.reference_ticks && <small className="block text-xs text-muted-foreground">{angle}</small>}
                 </TableCell>
+                <TableCell><JointAngleMove session={session} index={i} /></TableCell>
                 <TableCell>
                   <JointModeControl session={session} id={j.id} label={labels[i]} />
                   <small className="text-xs text-muted-foreground">{r?.torque == null ? '扭矩未知' : r.torque ? '已使能' : '已卸力'}</small>
@@ -408,22 +437,22 @@ export function CalibrationPose({ session, saved }: SessionProps & { saved?: () 
   return (
     <div className="grid gap-4 lg:grid-cols-[1.15fr_1fr]">
       <div className="flex min-h-72">
-        <PoseView angles={state?.reference} label="标准零位姿态 · 固定参照" />
+        <PoseView angles={state?.reference} label="RL 标准站姿 · 含关节预设角度" />
       </div>
       <Panel
-        title="对照标准姿态，手动摆正"
-        description="按需启用柔顺跟随。全部关节稳定至少 1 秒后，一键采集并保存零位；回归零位需先启用保持或柔顺跟随。"
+        title="按标准站姿重新校准"
+        description="按需启用柔顺跟随，全部关节稳定至少 1 秒后采集。这里会扣除标准站姿的预设角度；新装机的全 0° 校准请使用初始化引导。"
       >
         <FieldGroup>
           <div className="flex flex-wrap gap-2">
             <Button
               disabled={!state?.active || busy}
               onClick={async () => {
-                if (await confirm('将当前姿态设为零位？', '请确认实物已摆成标准姿态并保持稳定。将读取全部关节、计算并保存软件零位，原文件会备份。'))
+                if (await confirm('按标准站姿重新校准？', '请确认实物与图中的 RL 标准站姿一致。本操作会扣除标准站姿的预设角度，再将零位写入舵机。'))
                   if (await act(async () => { await run('capture'); await run('save') }, '舵机零位、方向与限位已保存')) saved?.()
               }}
             >
-              将当前姿态设为零位
+              按标准站姿重新校准
             </Button>
             {state?.candidate && <Button
               variant="outline"
@@ -432,7 +461,7 @@ export function CalibrationPose({ session, saved }: SessionProps & { saved?: () 
                 if (
                   await confirm(
                     '保存标准姿态与零位？',
-                    '将根据采集结果计算软件零位，并备份原标定文件。',
+                    '将根据采集结果计算模型零位并写入舵机。',
                   )
                 )
                   if (await act(() => run('save'), '舵机零位、方向与限位已保存')) saved?.()
@@ -440,21 +469,6 @@ export function CalibrationPose({ session, saved }: SessionProps & { saved?: () 
             >
               重试保存已采集零位
             </Button>}
-            <Button
-              variant="outline"
-              disabled={!state?.active || busy || state.joint_states.some(joint => joint.mode === 'off' || joint.mode === 'moving') || state.settings.some((j) => j.zero_ticks == null)}
-              onClick={async () => {
-                if (
-                  await confirm(
-                    '回归零位？',
-                    '请扶稳实物并确认关节运动空间，全部关节将缓慢回归标准姿态。',
-                  )
-                )
-                  await act(() => run('home'), '归位请求已接受，请查看实际回读')
-              }}
-            >
-              回归零位
-            </Button>
           </div>
           {state?.saved && (
             <p className="break-all text-xs text-muted-foreground">已保存至 {state.saved}</p>

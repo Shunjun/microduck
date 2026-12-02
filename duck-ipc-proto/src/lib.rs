@@ -716,7 +716,9 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// chorale performance beacons. Update all IPC components together.
 /// API 88 adds per-joint debug states, individual mode control and staged limit
 /// previews. Update robotd, Studio and debug clients together.
-pub const API_VERSION: u32 = 88;
+/// API 89 adds explicit all-zero-pose commissioning capture. Upgrade Studio together.
+/// API 90 adds zero-only debug return, independent of direction and software limits.
+pub const API_VERSION: u32 = 90;
 
 /// The observation width every policy this robot family runs is built against.
 ///

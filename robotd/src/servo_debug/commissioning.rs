@@ -147,6 +147,7 @@ impl Controller {
         }
         for key in [
             "commissioning_reference_ticks",
+            "commissioning_reference_angles",
             "commissioning_joint_calibrated",
             "commissioning_mirrored",
             "commissioning_midpoint_prepared",
@@ -163,6 +164,7 @@ impl Controller {
             restore,
         });
         self.status.reference_ticks = None;
+        self.status.reference = DEFAULT_POSITION;
         self.status.joint_calibrated = [false; NUM_JOINTS];
         self.status.mirrored = [false; NUM_JOINTS];
         self.status.candidate = None;
@@ -213,6 +215,7 @@ impl Controller {
         &mut self,
         path: &Path,
         _io: &mut duck_control::safety::Safety<T>,
+        reference_angles: [f64; NUM_JOINTS],
     ) -> Result<(), String> {
         if !self.status.calibration_required {
             return Err("reference-first capture is for commissioning only".into());
@@ -229,11 +232,13 @@ impl Controller {
         // here: that unloads every joint and drops the robot out of its sampled pose.
         let mut document = self.settings_document(path, &joints)?;
         document["commissioning_reference_ticks"] = json!(pose);
+        document["commissioning_reference_angles"] = json!(reference_angles);
         document["commissioning_joint_calibrated"] = json!(([false; NUM_JOINTS]));
         document["commissioning_mirrored"] = json!(([false; NUM_JOINTS]));
         self.store_document(path, document, true)?;
         self.status.settings = joints;
         self.status.reference_ticks = Some(pose);
+        self.status.reference = reference_angles;
         self.status.joint_calibrated = [false; NUM_JOINTS];
         self.status.mirrored = [false; NUM_JOINTS];
         self.status.candidate = None;
@@ -303,12 +308,13 @@ impl Controller {
             zero_ticks: Some(if fixed_zero {
                 2048
             } else {
-                zero_for_pose(pose[i], direction, DEFAULT_POSITION[i]).map_err(|e| e.to_string())?
+                zero_for_pose(pose[i], direction, self.status.reference[i])
+                    .map_err(|e| e.to_string())?
             }),
             min_ticks: Some(min_ticks),
             max_ticks: Some(max_ticks),
         };
-        let standard_target = reference_target(joints[i], DEFAULT_POSITION[i])?;
+        let standard_target = reference_target(joints[i], self.status.reference[i])?;
         if fixed_zero {
             pose[i] = standard_target.round() as i32;
         }
@@ -323,7 +329,8 @@ impl Controller {
             let peer = i + 10;
             if fixed_zero {
                 pose[peer] = (2048.
-                    + DEFAULT_POSITION[peer] * f64::from(direction) * 4096. / std::f64::consts::TAU)
+                    + self.status.reference[peer] * f64::from(direction) * 4096.
+                        / std::f64::consts::TAU)
                     .round() as i32;
             }
             //Compatible: the supplied symmetric CAD uses the same local encoder-axis
@@ -336,13 +343,13 @@ impl Controller {
                 zero_ticks: Some(if fixed_zero {
                     2048
                 } else {
-                    zero_for_pose(pose[peer], direction, DEFAULT_POSITION[peer])
+                    zero_for_pose(pose[peer], direction, self.status.reference[peer])
                         .map_err(|e| e.to_string())?
                 }),
                 min_ticks: Some(pose[peer] - (max_ticks - pose[i])),
                 max_ticks: Some(pose[peer] - (min_ticks - pose[i])),
             };
-            reference_target(joints[peer], DEFAULT_POSITION[peer])?;
+            reference_target(joints[peer], self.status.reference[peer])?;
             done[peer] = true;
             mirrored[peer] = true;
         }

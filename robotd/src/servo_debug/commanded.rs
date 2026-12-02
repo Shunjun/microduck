@@ -1,6 +1,9 @@
 //! Bounded explicit motions owned by their respective joint states.
 use super::*;
 
+// Encoder ticks: 16 / 4096 turn is about 1.4 degrees.
+const ARRIVAL_TOLERANCE_TICKS: i32 = 16;
+
 #[derive(Clone, Copy)]
 pub(super) struct CommandedMotion {
     pub(super) target: i32,
@@ -8,17 +11,51 @@ pub(super) struct CommandedMotion {
     pub(super) max: i32,
     pub(super) deadline: Instant,
     pub(super) soft: bool,
+    zero_return: bool,
     progress_at: Instant,
     progress_position: i32,
 }
 
+#[derive(Clone, Copy)]
+enum MotionBounds {
+    Configured,
+    Preview([i32; 2]),
+    Zero,
+}
+
 impl Controller {
+    pub(super) fn begin_zero_command<T: duck_control::RobotIo>(
+        &mut self,
+        io: &mut duck_control::safety::Safety<T>,
+        id: u8,
+        ticks: i32,
+    ) -> Result<(), String> {
+        self.begin_bounded_command(io, id, ticks, MotionBounds::Zero)
+    }
+
     pub(super) fn begin_command<T: duck_control::RobotIo>(
+        &mut self,
+        io: &mut duck_control::safety::Safety<T>,
+        id: u8,
+        ticks: i32,
+        preview_limits: Option<[i32; 2]>,
+    ) -> Result<(), String> {
+        self.begin_bounded_command(
+            io,
+            id,
+            ticks,
+            preview_limits
+                .map(MotionBounds::Preview)
+                .unwrap_or(MotionBounds::Configured),
+        )
+    }
+
+    fn begin_bounded_command<T: duck_control::RobotIo>(
         &mut self,
         _io: &mut duck_control::safety::Safety<T>,
         id: u8,
         ticks: i32,
-        preview_limits: Option<[i32; 2]>,
+        bounds: MotionBounds,
     ) -> Result<(), String> {
         let index = JOINT_IDS
             .iter()
@@ -36,7 +73,9 @@ impl Controller {
         };
         let measured = self.positions()?;
         self.command_powered(id)?;
-        let (min, max) = if let Some([min, max]) = preview_limits {
+        let (min, max) = if let MotionBounds::Zero = bounds {
+            (0, 4095)
+        } else if let MotionBounds::Preview([min, max]) = bounds {
             if !self.status.calibration_required {
                 return Err("preview limits are only available during calibration".into());
             }
@@ -72,6 +111,7 @@ impl Controller {
             min,
             max,
             soft: self.joints[index].soft(),
+            zero_return: matches!(bounds, MotionBounds::Zero),
             deadline: Instant::now() + Duration::from_millis(steps * 300) + Duration::from_secs(3),
             progress_at: Instant::now(),
             progress_position: measured[index],
@@ -103,7 +143,7 @@ impl Controller {
                         JOINT_IDS[i]
                     ));
                 }
-                if (motion.target - current).abs() > 2 {
+                if (motion.target - current).abs() > ARRIVAL_TOLERANCE_TICKS {
                     if Instant::now() >= motion.deadline {
                         return Err(format!(
                             "servo {}: commanded motion timed out",
@@ -128,13 +168,13 @@ impl Controller {
             let current = measured[i];
             if motion.soft {
                 // Fresh measured goal at the soft cap precedes restoring holding output.
-                self.command_position(io, id, current)?;
+                self.command_position(io, id, current, motion.zero_return)?;
                 motion.soft = false;
                 self.joints[i].control = JointControl::Moving { motion, resume };
                 let limit = self.follow_cap(i, self.status.follow_output_limit)?;
                 self.device(io, DeviceOp::OutputLimit { id, limit })?;
             }
-            if (motion.target - current).abs() <= 2 {
+            if (motion.target - current).abs() <= ARRIVAL_TOLERANCE_TICKS {
                 self.joints[i].control = match resume {
                     ResumeMode::Follow => JointControl::Follow(follow::Follow::new(current)),
                     ResumeMode::Hold => JointControl::Hold { target: current },
@@ -147,7 +187,7 @@ impl Controller {
                     motion.progress_position = current;
                 }
                 self.joints[i].control = JointControl::Moving { motion, resume };
-                self.command_position(io, id, current + (motion.target - current).clamp(-12, 12))?;
+                self.command_position(io, id, motion.target, motion.zero_return)?;
             }
         }
         self.sync_joint_status();
@@ -175,10 +215,11 @@ impl Controller {
         io: &mut duck_control::safety::Safety<T>,
         id: u8,
         ticks: i32,
+        zero_return: bool,
     ) -> Result<(), String> {
         self.device(
             io,
-            if self.status.calibration_required {
+            if self.status.calibration_required || zero_return {
                 DeviceOp::CommissioningPosition { id, ticks }
             } else {
                 DeviceOp::Position { id, ticks }
@@ -214,6 +255,18 @@ mod tests {
     }
 
     #[test]
+    fn explicit_move_sends_final_goal_without_intermediate_steps() {
+        let (_dir, mut c, mut io) = fixture();
+        let initial = c.positions().unwrap();
+        let goal = initial[0] + 200;
+        c.begin_command(&mut io, JOINT_IDS[0], goal, None).unwrap();
+        c.command_tick(&mut io, &initial).unwrap();
+        let readings = io.servo_debug(&DeviceOp::Read).unwrap();
+        assert_eq!(readings[0].ticks, Some(goal));
+        assert_eq!(readings[1].ticks, Some(initial[1]));
+    }
+
+    #[test]
     fn two_joint_moves_progress_concurrently_while_another_joint_keeps_following() {
         let (_dir, mut c, mut io) = fixture();
         let initial = c.positions().unwrap();
@@ -231,8 +284,8 @@ mod tests {
         c.command_tick(&mut io, &measured).unwrap();
         c.device(&mut io, DeviceOp::Read).unwrap();
         let progressed = c.positions().unwrap();
-        assert_eq!(progressed[0], initial[0] + 12);
-        assert_eq!(progressed[1], initial[1] + 12);
+        assert_eq!(progressed[0], initial[0] + 35);
+        assert_eq!(progressed[1], initial[1] + 50);
         assert_eq!(progressed[2], measured[2]);
         assert_eq!(&progressed[3..], &initial[3..]);
     }
@@ -246,7 +299,8 @@ mod tests {
         c.begin_command(&mut io, JOINT_IDS[0], goal, None).unwrap();
         assert_eq!(c.joints[0].target(), Some(goal));
         assert!(c.status.moving);
-        for expected in [initial[0] + 12, initial[0] + 24, goal] {
+        {
+            let expected = goal;
             let measured = c.positions().unwrap();
             c.command_tick(&mut io, &measured).unwrap();
             c.device(&mut io, DeviceOp::Read).unwrap();
@@ -351,7 +405,7 @@ mod tests {
         assert!(c.status.follow_soft[1]);
         assert_eq!(&c.targets().unwrap()[1..], &targets.unwrap()[1..]);
         c.device(&mut io, DeviceOp::Read).unwrap();
-        assert_eq!(c.status.readings[0].ticks, Some(measured[0] + 12));
+        assert_eq!(c.status.readings[0].ticks, Some(measured[0] + 20));
         assert_eq!(
             c.status.readings[0].output_limit,
             Some(c.status.follow_output_limit)
@@ -372,7 +426,7 @@ mod tests {
         c.last_read = None;
         c.tick(&h, &mut io, true);
         c.device(&mut io, DeviceOp::Read).unwrap();
-        assert_eq!(c.positions().unwrap()[0], initial[0] + 12);
+        assert_eq!(c.positions().unwrap()[0], initial[0] + 40);
         assert_eq!(&c.targets().unwrap()[1..], &follow_target.unwrap()[1..]);
         c.execute(
             &h.path,
@@ -416,7 +470,7 @@ mod tests {
         c.last_read = None;
         c.tick(&h, &mut io, true);
         c.device(&mut io, DeviceOp::Read).unwrap();
-        assert_eq!(c.positions().unwrap()[0], initial[0] + 24);
+        assert_eq!(c.positions().unwrap()[0], initial[0] + 40);
         c.execute(
             &h.path,
             &mut io,
@@ -510,8 +564,8 @@ mod tests {
         assert!(receiver.try_recv().unwrap().is_err());
         c.device(&mut io, DeviceOp::Read).unwrap();
         let progressed = c.positions().unwrap();
-        assert_eq!(progressed[0], initial[0] + 12);
-        assert_eq!(progressed[1], initial[1] + 12);
+        assert_eq!(progressed[0], initial[0] + 60);
+        assert_eq!(progressed[1], initial[1] + 60);
         let snapshot = h.status();
         assert_eq!(snapshot.joint_states[0].target_ticks, Some(initial[0] + 60));
         assert_eq!(
@@ -535,9 +589,9 @@ mod tests {
         c.last_read = None;
         c.tick(&h, &mut io, true);
         c.device(&mut io, DeviceOp::Read).unwrap();
-        assert_eq!(c.positions().unwrap()[0], initial[0] + 12);
-        assert_eq!(c.positions().unwrap()[1], initial[1] + 24);
-        assert!(c.joints[1].moving());
+        assert_eq!(c.positions().unwrap()[0], initial[0] + 60);
+        assert_eq!(c.positions().unwrap()[1], initial[1] + 60);
+        assert!(!c.joints[1].moving());
         assert!(matches!(c.joints[2].control, JointControl::Follow(_)));
     }
 
@@ -578,6 +632,28 @@ mod tests {
         c.device(&mut io, DeviceOp::Read).unwrap();
         assert_eq!(c.positions().unwrap(), initial);
         assert!(c.status.readings.iter().all(|r| r.torque == Some(true)));
+    }
+
+    #[test]
+    fn completion_accepts_sixteen_ticks_of_servo_error_but_rejects_stall_outside_it() {
+        for error in [-17, -16, 16, 17] {
+            let (_dir, mut c, mut io) = fixture();
+            let mut measured = c.positions().unwrap();
+            let goal = measured[0] + 100;
+            c.begin_command(&mut io, JOINT_IDS[0], goal, None).unwrap();
+            measured[0] = goal + error;
+            if let JointControl::Moving { motion, .. } = &mut c.joints[0].control {
+                motion.progress_position = measured[0];
+                motion.progress_at = Instant::now() - Duration::from_secs(3);
+            }
+            let result = c.command_tick(&mut io, &measured);
+            if error.abs() <= 16 {
+                result.unwrap();
+                assert!(!c.joints[0].moving());
+            } else {
+                assert!(result.unwrap_err().contains("no progress"));
+            }
+        }
     }
 
     #[test]

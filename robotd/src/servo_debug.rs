@@ -60,6 +60,7 @@ pub enum Request {
     },
     ReferencePrepare,
     ReferenceCapture,
+    ZeroReferenceCapture,
     FollowLimit {
         limit: u16,
     },
@@ -108,6 +109,7 @@ pub enum Request {
         ticks: i32,
     },
     Home,
+    ReturnZero,
     Capture,
     Save,
 }
@@ -240,7 +242,13 @@ impl Status {
             mirrored: serde_json::from_value(document["commissioning_mirrored"].clone())
                 .unwrap_or([false; NUM_JOINTS]),
             names: JOINT_NAMES.iter().map(|s| s.to_string()).collect(),
-            reference: DEFAULT_POSITION,
+            //Compatible: earlier saved checkpoints captured the standing pose.
+            reference: serde_json::from_value::<[f64; NUM_JOINTS]>(
+                document["commissioning_reference_angles"].clone(),
+            )
+            .ok()
+            .filter(|angles| angles.iter().all(|a| a.is_finite()))
+            .unwrap_or(DEFAULT_POSITION),
             settings,
             readings: vec![],
             candidate: None,
@@ -620,6 +628,7 @@ impl Controller {
             let preserves_support = matches!(
                 pending.request,
                 Request::ReferenceCapture
+                    | Request::ZeroReferenceCapture
                     | Request::ImuPoseCapture { .. }
                     | Request::ImuCapture { .. }
                     | Request::ImuSave
@@ -627,6 +636,7 @@ impl Controller {
                     | Request::JointMode { .. }
                     | Request::Position { .. }
                     | Request::MoveToLimit { .. }
+                    | Request::ReturnZero
             );
             let persist = matches!(
                 pending.request,
@@ -636,6 +646,7 @@ impl Controller {
                     | Request::Units { .. }
                     | Request::ImuSave
                     | Request::ReferenceCapture
+                    | Request::ZeroReferenceCapture
                     | Request::JointCalibration { .. }
             );
             let paused = (expired || self.encoder_fault.pending())
@@ -940,6 +951,7 @@ impl Controller {
                 | Request::Save
                 | Request::ReferencePrepare
                 | Request::ReferenceCapture
+                | Request::ZeroReferenceCapture
         ) && io
             .calibration_snapshot()
             .is_ok_and(|s| s.driver == duck_control::servo_calibration::Driver::Xl330)
@@ -958,7 +970,8 @@ impl Controller {
                 self.device(io, DeviceOp::Read)?;
             }
             Request::ReferencePrepare => self.prepare_reference(path, io)?,
-            Request::ReferenceCapture => self.capture_reference(path, io)?,
+            Request::ReferenceCapture => self.capture_reference(path, io, DEFAULT_POSITION)?,
+            Request::ZeroReferenceCapture => self.capture_reference(path, io, [0.; NUM_JOINTS])?,
             Request::JointCalibration {
                 id,
                 direction,
@@ -1362,6 +1375,53 @@ impl Controller {
             } => {
                 self.begin_command(io, id, ticks, Some([min_ticks, max_ticks]))?;
             }
+            Request::ReturnZero => {
+                if self.any_moving() {
+                    return Err("wait for active joint movements before returning to zero".into());
+                }
+                let measured = self.positions()?;
+                let captured_zero = self
+                    .status
+                    .reference_ticks
+                    .filter(|_| self.status.reference.iter().all(|angle| angle.abs() < 1e-9));
+                let mut goals = [0; NUM_JOINTS];
+                for (i, goal) in goals.iter_mut().enumerate() {
+                    if matches!(self.joints[i].control, JointControl::Off) {
+                        return Err(
+                            "enable all joints' hold/follow before returning to zero".into()
+                        );
+                    }
+                    *goal = self.status.settings[i]
+                        .zero_ticks
+                        .or_else(|| captured_zero.map(|ticks| ticks[i]))
+                        .ok_or_else(|| {
+                            format!("servo {}: capture the all-zero pose first", JOINT_IDS[i])
+                        })?;
+                    if !(0..=4095).contains(&measured[i]) || !(0..=4095).contains(goal) {
+                        return Err(format!(
+                            "servo {}: zero return outside single-turn range",
+                            JOINT_IDS[i]
+                        ));
+                    }
+                    if self
+                        .status
+                        .readings
+                        .iter()
+                        .find(|r| r.id == JOINT_IDS[i])
+                        .and_then(|r| r.torque)
+                        != Some(true)
+                    {
+                        return Err(format!(
+                            "servo {}: enable hold/follow before returning to zero",
+                            JOINT_IDS[i]
+                        ));
+                    }
+                }
+                for (i, goal) in goals.into_iter().enumerate() {
+                    self.begin_zero_command(io, JOINT_IDS[i], goal)?;
+                }
+                self.samples.clear();
+            }
             Request::Home => {
                 if self.all_off() {
                     return Err("enable hold/follow before returning to zero".into());
@@ -1473,6 +1533,7 @@ fn host_metadata_only(mut document: Value) -> Value {
     if let Some(doc) = document.as_object_mut() {
         for field in [
             "commissioning_reference_ticks",
+            "commissioning_reference_angles",
             "commissioning_joint_calibrated",
             "commissioning_mirrored",
             "commissioning_midpoint_prepared",
