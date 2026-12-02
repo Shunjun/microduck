@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { robot, useConnected } from '@/lib/api'
-import type { Entry, Policies, Policy } from '@/lib/model'
-import { modelsForSlot, policySlots, trialSkill } from '@/lib/policy-slots'
+import type { Entry, Health, Policies, Policy } from '@/lib/model'
+import { modelsForSlot, policyError, policySlots, trialSkill } from '@/lib/policy-slots'
 import { preferences } from '@/lib/motion'
 import { actionName } from '@/lib/action-name'
 import { Joystick } from './Joystick'
@@ -19,57 +19,33 @@ interface PolicyRowProps {
   policy: Policy
   entries: Entry[]
   enabled: boolean
-  refresh: () => void
+  busy: boolean
+  selection: string | null
+  select: (path: string | null) => void
   trial: (slot: string) => void
 }
 
-function PolicyRow({ policy, entries, enabled, refresh, trial }: PolicyRowProps) {
-  const [busy, setBusy] = useState(false)
+function PolicyRow({ policy, entries, enabled, busy, selection, select, trial }: PolicyRowProps) {
   const ready = useConnected()
-  const { act, confirm } = useFeedback()
   const definition = policySlots.find(([slot]) => slot === policy.slot)
   const models = modelsForSlot(entries, policy.slot)
-  const current = models.find((model) => model.path === policy.path)
-  const value = current?.path ?? (policy.path && policy.overridden ? 'current' : 'default')
-  async function bind(path: string) {
-    if (path === 'current' || path === value) return
-    if (!(await confirm('更换「' + (definition?.[1] ?? policy.slot) + '」模型？', '请先停止运动并扶稳实物。绑定会保存到设备，可能触发重新就位。'))) return
-    setBusy(true)
-    await act(async () => {
-      window.dispatchEvent(new Event('studio-stop'))
-      await robot.request('robot.stop')
-      await robot.request('robot.loadPolicy', { slot: policy.slot, path: path === 'default' ? null : path })
-      for (let attempt = 0; attempt < 40; attempt++) {
-        const report = await robot.request<Policies>('robot.policies')
-        const loaded = report.slots.find((entry) => entry.slot === policy.slot)
-        if (loaded?.error) throw Error('模型加载失败，请查看设备日志。')
-        if (loaded && (path === 'default' ? !loaded.overridden : loaded.path === path)) {
-          refresh()
-          return
-        }
-        await new Promise((resolve) => setTimeout(resolve, 250))
-      }
-      throw Error('绑定已提交，但尚未确认加载完成。请刷新后检查。')
-    }, '策略模型已更新。')
-    refresh()
-    setBusy(false)
-  }
+  const currentIsExternal = policy.available && policy.path && !models.some((model) => model.path === policy.path)
   return (
     <div className="flex flex-col gap-3 py-4 sm:flex-row sm:items-center">
       <div className="min-w-0 flex-1">
         <h3 className="text-sm font-medium">{definition?.[1] ?? policy.slot}</h3>
         <p className="text-xs text-muted-foreground">{definition?.[2]}</p>
-        <Problem>{policy.error ? '模型加载异常，请检查设备日志。' : undefined}</Problem>
+        <Problem>{!selection ? `未指定${definition?.[1] ?? policy.slot}模型` : selection === policy.path ? policyError(policy.error) : undefined}</Problem>
       </div>
-      <div className="flex items-center gap-2 sm:w-[24rem]">
+      <div className="flex items-center gap-2 sm:w-[28rem]">
         <div className="min-w-0 flex-1">
-          <Choice label={(definition?.[1] ?? policy.slot) + '使用的模型'} compact value={value} disabled={busy || !ready} onChange={(path) => void bind(path)} options={[
-            ['default', '使用项目默认模型'],
-            ...(value === 'current' ? [['current', '当前设备模型'] as [string, string]] : []),
+          <Choice label={(definition?.[1] ?? policy.slot) + '使用的模型'} compact value={selection ?? 'unspecified'} disabled={busy || !ready} onChange={(path) => select(path === 'unspecified' ? null : path)} options={[
+            ['unspecified', '未指定模型'],
+            ...(currentIsExternal ? [[policy.path!, policy.overridden ? '当前设备模型' : '使用项目默认模型'] as [string, string]] : []),
             ...models.map((model) => [model.path, actionName(model)] as [string, string]),
           ]} />
         </div>
-        <Button size="sm" variant="outline" disabled={busy || !enabled || !ready || !policy.path || !!policy.error} onClick={() => trial(policy.slot)}>试运行</Button>
+        <Button size="sm" variant="outline" disabled={busy || !enabled || !ready || !policy.available || !policy.path || !!policy.error} onClick={() => trial(policy.slot)}>试运行</Button>
       </div>
     </div>
   )
@@ -124,7 +100,9 @@ function PolicyTrial({ slot, close }: TrialProps) {
       }
     }
     const ok = await act(async () => {
-      if (!robot.fresh() || !(robot.health?.healthy || robot.health?.degraded)) throw Error('设备反馈未就绪，无法试运行。')
+      if (!robot.fresh()) throw Error('未收到最近 1.5 秒内的设备状态，无法试运行。')
+      const health = await robot.request<Health>('robot.health')
+      if (!(health.healthy || health.degraded)) throw Error(`设备暂不可运行：${health.reason ?? '设备健康检查未通过'}`)
       owned.current = true
       await robot.request('robot.enable', { on: true })
       check()
@@ -162,9 +140,48 @@ function PolicyTrial({ slot, close }: TrialProps) {
 
 export function PolicyBindings({ entries, policies, refresh }: PolicyBindingsProps) {
   const [trial, setTrial] = useState<string | null>(null)
+  const [draft, setDraft] = useState<Record<string, string | null>>({})
+  const [busy, setBusy] = useState(false)
+  const ready = useConnected()
+  const { act, confirm } = useFeedback()
+  const bindings = Object.fromEntries(policySlots.map(([slot]) => [slot,
+    Object.hasOwn(draft, slot) ? draft[slot] : policies?.slots.find((policy) => policy.slot === slot && policy.available)?.path ?? null,
+  ]))
+  const changed = Object.keys(draft).some((slot) => draft[slot] !== (policies?.slots.find((policy) => policy.slot === slot)?.path ?? null))
+  async function apply() {
+    if (!(await confirm('确认应用全部策略绑定？', '请先停止运动并扶稳实物。整组模型会一起加载，未指定的可选动作将停用。'))) return
+    setBusy(true)
+    const ok = await act(async () => {
+      if (!bindings.walk) throw Error('未指定行走模型')
+      window.dispatchEvent(new Event('studio-stop'))
+      await robot.request('robot.stop')
+      try {
+        await robot.request('robot.loadPolicy', { bindings })
+      } catch (error) {
+        throw Error(policyError(error instanceof Error ? error.message : String(error)))
+      }
+      for (let attempt = 0; attempt < 80; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 250))
+        const report = await robot.request<Policies>('robot.policies')
+        if (report.change_error) throw Error(policyError(report.change_error))
+        if (policySlots.every(([slot]) => {
+          const loaded = report.slots.find((policy) => policy.slot === slot)
+          return loaded && loaded.path === bindings[slot] && (!bindings[slot] || !loaded.error)
+        })) return
+      }
+      throw Error('绑定已提交，但尚未确认加载完成。请刷新后检查。')
+    }, '全部策略绑定已更新。')
+    if (ok) setDraft({})
+    refresh()
+    setBusy(false)
+  }
   return (
-    <Panel title="策略" description="选择每种行为使用的模型。更换后会保存绑定；试运行会实际驱动小鸭。">
-      {policies ? <div className="divide-y">{policies.slots.map((policy) => <PolicyRow key={policy.slot} policy={policy} entries={entries} enabled={policies.enabled} refresh={refresh} trial={setTrial} />)}</div> : <p className="text-sm text-muted-foreground">等待读取设备策略…</p>}
+    <Panel title="策略" description="先选择各项模型，再统一确认。未指定的可选动作不会影响其他策略运行；试运行会实际驱动小鸭。">
+      {policies ? <div className="divide-y">{policies.slots.map((policy) => <PolicyRow key={policy.slot} policy={policy} entries={entries} enabled={policies.enabled && !changed} busy={busy} selection={bindings[policy.slot]} select={(path) => setDraft((current) => ({ ...current, [policy.slot]: path }))} trial={setTrial} />)}</div> : <p className="text-sm text-muted-foreground">等待读取设备策略…</p>}
+      <div className="flex items-center justify-end gap-3">
+        {changed && <p className="text-sm text-muted-foreground">有未确认的更改</p>}
+        <Button disabled={!policies || !ready || busy} onClick={() => void apply()}>{busy ? '应用中…' : '确认'}</Button>
+      </div>
       {policies && !policies.enabled && <p className="text-sm text-muted-foreground">设备未启用策略运行，暂时不能试运行。</p>}
       {trial && <PolicyTrial slot={trial} close={() => setTrial(null)} />}
     </Panel>

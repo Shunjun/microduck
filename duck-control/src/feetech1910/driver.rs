@@ -194,7 +194,9 @@ impl<B: RegisterBus> RobotIo for FeetechIo<B> {
             sensors.velocities[i] = f64::from(servo.speed_raw)
                 * f64::from(joint.direction)
                 * self.config.speed_rad_s_per_unit;
-            sensors.currents_ma[i] = f64::from(servo.current_raw) * self.config.current_ma_per_unit;
+            sensors.currents_ma[i] =
+                f64::from(super::feedback::signed_magnitude(servo.current_raw))
+                    * self.config.current_ma_per_unit;
             slow.volts += servo.voltage / NUM_JOINTS as f64;
             slow.temps_c[i] = f64::from(servo.temperature_c);
         }

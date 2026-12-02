@@ -67,10 +67,7 @@ fn commissioning_position(bus: &mut impl RawBus, id: u8, ticks: i32) -> Result<(
     if !(0..=4095).contains(&ticks) {
         return Err(error("commissioning position outside live frame 0..4095"));
     }
-    let r = registers(bus, id)?;
-    if !(r.min..=r.max).contains(&ticks) {
-        return Err(error("XL330 target outside hardware limits"));
-    }
+    registers(bus, id)?;
     bus.write(id, 116, ticks.to_le_bytes().to_vec())
 }
 impl RawBus for Xl330Controller {
@@ -286,12 +283,12 @@ impl DynamixelIo {
                     .iter()
                     .position(|j| j == id)
                     .ok_or_else(|| error("unknown XL330 id"))?;
-                let r = registers(&mut self.controller, *id)?;
+                registers(&mut self.controller, *id)?;
                 if matches!(op, DeviceOp::Position { .. }) {
                     self.calibration[i].checked_target(*ticks)?;
                 }
-                if !(r.min..=r.max).contains(ticks) {
-                    return Err(error("XL330 target outside hardware limits"));
+                if !(0..=4095).contains(ticks) {
+                    return Err(error("XL330 target outside single-turn command range"));
                 }
                 self.controller
                     .write(*id, 116, ticks.to_le_bytes().to_vec())?;
@@ -301,10 +298,10 @@ impl DynamixelIo {
                 if *on {
                     let mut holds = Vec::new();
                     for &id in &ids {
-                        let r = registers(&mut self.controller, id)?;
+                        registers(&mut self.controller, id)?;
                         let ticks = i32::from_le_bytes(read(&mut self.controller, id, 132)?);
-                        if !(r.min..=r.max).contains(&ticks) {
-                            return Err(error("XL330 current pose outside limits; cannot hold"));
+                        if !(0..=4095).contains(&ticks) {
+                            return Err(error("XL330 current pose outside single-turn range"));
                         }
                         holds.push((id, ticks));
                     }
@@ -499,7 +496,10 @@ mod tests {
             assert!(commissioning_position(&mut bus, 13, ticks).is_err());
         }
         bus.memory[48..52].copy_from_slice(&3000i32.to_le_bytes());
-        assert!(commissioning_position(&mut bus, 13, 3500).is_err());
+        commissioning_position(&mut bus, 13, 3500).unwrap();
+        assert_eq!(&bus.memory[116..120], &3500i32.to_le_bytes());
+        assert_eq!(bus.writes, vec![116]);
+        bus.writes.clear();
         bus.memory[11] = 1;
         assert!(commissioning_position(&mut bus, 13, 2048).is_err());
         bus.memory[11] = 3;

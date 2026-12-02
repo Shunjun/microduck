@@ -87,6 +87,7 @@ export interface Frame {
 
 export interface Health {
   healthy: boolean
+  reason?: string | null
   degraded?: boolean
   battery?: { percent: number; volts: number }
   imu?: { ready: boolean; missing: boolean; consecutive_stale_blocks: number }
@@ -118,10 +119,11 @@ export interface Skills {
   built_in?: string[]
 }
 export interface Policy {
+  available: boolean
   slot: string
   path: string | null
   overridden?: boolean
   error?: string
 }
 
-export interface Policies { enabled: boolean; control_enabled?: boolean; skills?: string[]; slots: Policy[]; sitting?: boolean; homed?: boolean }
+export interface Policies { change_error?: string | null; enabled: boolean; control_enabled?: boolean; skills?: string[]; slots: Policy[]; sitting?: boolean; homed?: boolean }

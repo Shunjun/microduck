@@ -672,12 +672,27 @@ fn slot_report(
         .into_iter()
         .map(|slot| {
             let path = cfg.slot(slot);
+            let error = errors.get(slot).map(|error| {
+                // Name the dependency that failed, rather than blaming the requested slot.
+                Slot::ALL
+                    .into_iter()
+                    .find(|dependency| {
+                        cfg.slot(*dependency).is_some_and(|p| {
+                            !p.is_file() && error.contains(&p.display().to_string())
+                        })
+                    })
+                    .map_or_else(
+                        || error.to_owned(),
+                        |dependency| format!("model not specified: {}", dependency.as_str()),
+                    )
+            });
             proto::PolicySlot {
+                available: path.is_some_and(|p| p.is_file()),
                 slot: slot.as_str().to_owned(),
                 path: path.map(|p| p.display().to_string()),
                 origin: path.map(|p| origin_of(p).to_owned()),
                 overridden: policy_params.slot(slot).is_some(),
-                error: errors.get(slot).map(str::to_owned),
+                error,
             }
         })
         .collect()
@@ -6377,6 +6392,53 @@ fn load_policy_request(
     state: &RobotState,
     intents: &Intents,
 ) -> proto::IntentResult {
+    if let Some(bindings) = &p.bindings {
+        if p.slot.is_some() || p.path.is_some() {
+            return proto::IntentResult::refused("bindings cannot be combined with slot/path");
+        }
+        if !state.policy_enabled {
+            return proto::IntentResult::refused("policies are disabled on this robot");
+        }
+        if bindings.len() != Slot::ALL.len()
+            || Slot::ALL
+                .iter()
+                .any(|slot| !bindings.contains_key(slot.as_str()))
+        {
+            return proto::IntentResult::refused("bindings must specify every policy slot");
+        }
+        let mut changes = Vec::new();
+        for slot in Slot::ALL {
+            let path = match bindings[slot.as_str()].as_deref() {
+                None if slot == Slot::Walk => {
+                    return proto::IntentResult::refused("model not specified: walk");
+                }
+                None => PathBuf::from("none"),
+                Some(path) => {
+                    let path = PathBuf::from(path);
+                    if !path.is_absolute() {
+                        return proto::IntentResult::refused("policy paths must be absolute");
+                    }
+                    if !path.is_file() {
+                        return proto::IntentResult::refused(format!(
+                            "model not specified: {}",
+                            slot.as_str()
+                        ));
+                    }
+                    if let Err(error) = duck_control::policy::validate(&path) {
+                        return proto::IntentResult::refused(error.to_string());
+                    }
+                    path
+                }
+            };
+            changes.push((slot, Some(path)));
+        }
+        if let Err(error) = params::edit::set_slot_bindings(&state.config_path, &changes) {
+            return proto::IntentResult::refused(error);
+        }
+        state.policy_change_error.store(None);
+        intents.request_policy_change(intents::PolicyChange::Reload);
+        return proto::IntentResult::accepted();
+    }
     // The one combination the wire type allows and nothing means: there is no such thing as
     // loading one file into every slot.
     if p.slot.is_none() && p.path.is_some() {
@@ -10556,6 +10618,7 @@ mod tests {
             &intents,
             proto::Id::Number(1),
             &proto::Call::RobotLoadPolicy(proto::LoadPolicyParams {
+                bindings: None,
                 slot: Some("groundPick".into()),
                 path: Some("/srv/x.onnx".into()),
             }),
@@ -10591,6 +10654,7 @@ mod tests {
             &intents,
             proto::Id::Number(1),
             &proto::Call::RobotLoadPolicy(proto::LoadPolicyParams {
+                bindings: None,
                 slot: Some("walk".into()),
                 path: None,
             }),
@@ -10626,6 +10690,7 @@ mod tests {
             &intents,
             proto::Id::Number(1),
             &proto::Call::RobotLoadPolicy(proto::LoadPolicyParams {
+                bindings: None,
                 slot: Some("walk".into()),
                 path: Some("mine.onnx".into()),
             }),
@@ -10655,6 +10720,7 @@ mod tests {
             &intents,
             proto::Id::Number(1),
             &proto::Call::RobotLoadPolicy(proto::LoadPolicyParams {
+                bindings: None,
                 slot: None,
                 path: Some("/srv/x.onnx".into()),
             }),
@@ -10685,6 +10751,7 @@ mod tests {
             &intents,
             proto::Id::Number(1),
             &proto::Call::RobotLoadPolicy(proto::LoadPolicyParams {
+                bindings: None,
                 slot: Some("stand".into()),
                 path: Some("none".into()),
             }),
@@ -10728,6 +10795,7 @@ mod tests {
             &intents,
             proto::Id::Number(1),
             &proto::Call::RobotLoadPolicy(proto::LoadPolicyParams {
+                bindings: None,
                 slot: Some("walk".into()),
                 path: Some("none".into()),
             }),
@@ -10786,6 +10854,7 @@ mod tests {
             &intents,
             proto::Id::Number(1),
             &proto::Call::RobotLoadPolicy(proto::LoadPolicyParams {
+                bindings: None,
                 slot: None,
                 path: Some("none".into()),
             }),
@@ -10816,6 +10885,7 @@ mod tests {
             &intents,
             proto::Id::Number(1),
             &proto::Call::RobotLoadPolicy(proto::LoadPolicyParams {
+                bindings: None,
                 slot: Some("walk".into()),
                 path: None,
             }),
@@ -10847,6 +10917,7 @@ mod tests {
             &intents,
             proto::Id::Number(1),
             &proto::Call::RobotLoadPolicy(proto::LoadPolicyParams {
+                bindings: None,
                 slot: Some("walk".into()),
                 path: None,
             }),
@@ -10885,6 +10956,7 @@ mod tests {
             &intents,
             proto::Id::Number(1),
             &proto::Call::RobotLoadPolicy(proto::LoadPolicyParams {
+                bindings: None,
                 slot: None,
                 path: None,
             }),
@@ -10919,6 +10991,7 @@ mod tests {
             &intents,
             proto::Id::Number(1),
             &proto::Call::RobotLoadPolicy(proto::LoadPolicyParams {
+                bindings: None,
                 slot: None,
                 path: None,
             }),
@@ -10965,6 +11038,7 @@ mod tests {
             &intents,
             proto::Id::Number(1),
             &proto::Call::RobotLoadPolicy(proto::LoadPolicyParams {
+                bindings: None,
                 slot: Some("walk".into()),
                 path: None,
             }),

@@ -61,10 +61,6 @@ export function finishProblems(state: DebugState) {
   const problems: string[] = []
   if (!reusablePose(state)) problems.push('请先应用 15 个关节的方向与限位，采集并保存标准姿态。')
   if (!reusableImu(state)) problems.push('请确认安装方向，并独立保存身体 IMU 标定。')
-  if (!(Number.isFinite(state.speed_rad_s_per_unit) && Number(state.speed_rad_s_per_unit) > 0))
-    problems.push('缺少已确认的速度换算值（rad/s 每原始单位）。')
-  if (!(Number.isFinite(state.current_ma_per_unit) && Number(state.current_ma_per_unit) > 0))
-    problems.push('缺少已确认的电流换算值（mA 每原始单位）。')
   return problems
 }
 

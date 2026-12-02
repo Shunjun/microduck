@@ -357,7 +357,7 @@ mod tests {
             c.execute(&path, &mut io, follow()).unwrap();
             c.device(&mut io, DeviceOp::Read).unwrap();
             let sampled = c.last_read;
-            assert_eq!(c.status.readings[0].output_limit, Some(250));
+            assert_eq!(c.status.readings[0].output_limit, Some(FOLLOW_OUTPUT_LIMIT));
             c.execute(&path, &mut io, off()).unwrap();
             assert_eq!(c.status.readings[0].output_limit, Some(1000));
             c.execute(&path, &mut io, follow()).unwrap();

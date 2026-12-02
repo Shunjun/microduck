@@ -718,7 +718,7 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// previews. Update robotd, Studio and debug clients together.
 /// API 89 adds explicit all-zero-pose commissioning capture. Upgrade Studio together.
 /// API 90 adds zero-only debug return, independent of direction and software limits.
-pub const API_VERSION: u32 = 90;
+pub const API_VERSION: u32 = 91;
 
 /// The observation width every policy this robot family runs is built against.
 ///
@@ -2557,6 +2557,7 @@ pub mod test_support {
             Call::TelemetryStatus,
             Call::TelemetrySet(TelemetrySetParams { enabled: false }),
             Call::RobotLoadPolicy(LoadPolicyParams {
+                bindings: None,
                 slot: Some("walk".into()),
                 path: Some("/var/lib/robot/policies/bouncy.onnx".into()),
             }),
@@ -3797,6 +3798,10 @@ pub struct ModeResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LoadPolicyParams {
+    /// Apply a complete set of slot bindings together. Mutually exclusive with slot/path.
+    /// A null binding disables an optional slot; walk must name a model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bindings: Option<std::collections::BTreeMap<String, Option<String>>>,
     /// `"walk"`, `"stand"`, `"sitstand"`, `"ground_pick"`, `"kick_left"`, `"kick_right"` or
     /// `"roulade"`. A string for the reason [`SetModeParams`] carries one: a slot this build
     /// does not have should be refused with the list of ones it does, not fail to parse.
@@ -3878,6 +3883,9 @@ pub struct PoliciesResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PolicySlot {
+    /// Whether the resolved model file exists. Informational, not a health failure.
+    #[serde(default)]
+    pub available: bool,
     /// `"walk"`, `"stand"`, …
     pub slot: String,
     /// The file running in it. Absent means the slot is empty, which is a capability this

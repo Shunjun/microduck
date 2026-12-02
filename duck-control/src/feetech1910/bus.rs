@@ -18,6 +18,12 @@ pub trait RegisterBus {
         Err(fail("transport does not support clearing turn tracking"))
     }
     fn read(&mut self, id: u8, address: u8, length: u8) -> Result<Vec<u8>>;
+    /// Shutdown-only reads may inspect these passive registers despite a device
+    /// alarm. Transport/checksum/length errors still fail; normal reads stay strict.
+    fn read_shutdown_register(&mut self, id: u8, address: u8, length: u8) -> Result<Vec<u8>> {
+        shutdown_register(address, length)?;
+        self.read(id, address, length)
+    }
     /// Must preserve request order and reject device status errors.
     fn sync_read(&mut self, ids: &[u8], address: u8, length: u8) -> Result<Vec<Vec<u8>>>;
     fn sync_write(&mut self, ids: &[u8], address: u8, data: &[Vec<u8>]) -> Result<()>;
@@ -63,23 +69,20 @@ impl SerialBus {
         })
     }
 }
-impl RegisterBus for SerialBus {
-    fn reset_turns(&mut self, id: u8) -> Result<()> {
-        //Compatible: FT-SCS 0x0A clears full-angle tracking; 0x06 is NOT this command.
-        self.port
-            .clear(serialport::ClearBuffer::Input)
-            .map_err(|e| fail(e.to_string()))?;
-        self.port
-            .write_all(&reset_turns_packet(id))
-            .map_err(|e| fail(e.to_string()))?;
-        self.port.flush().map_err(|e| fail(e.to_string()))?;
-        // Drain an optional ACK. The caller verifies position, offset and all-off.
-        std::thread::sleep(Duration::from_millis(150));
-        self.port
-            .clear(serialport::ClearBuffer::Input)
-            .map_err(|e| fail(e.to_string()))
+fn shutdown_register(address: u8, length: u8) -> Result<()> {
+    if !matches!((address, length), (3, 2) | (40, 1) | (48, 2)) {
+        return Err(fail("register not permitted for shutdown read"));
     }
-    fn read(&mut self, id: u8, address: u8, length: u8) -> Result<Vec<u8>> {
+    Ok(())
+}
+impl SerialBus {
+    fn read_register(
+        &mut self,
+        id: u8,
+        address: u8,
+        length: u8,
+        allow_status: bool,
+    ) -> Result<Vec<u8>> {
         let (bytes, status) = self
             .protocol
             .read_with_error(self.port.as_mut(), id, address, length)
@@ -100,13 +103,37 @@ impl RegisterBus for SerialBus {
             Ok((status.byte(), &bytes)),
             std::time::Instant::now(),
         );
-        if !status.is_ok() {
+        if !allow_status && !status.is_ok() {
             return Err(fail(format!("device {id}: status 0x{:02x}", status.byte())));
         }
         if bytes.len() != usize::from(length) {
             return Err(fail(format!("device {id}: short register read")));
         }
         Ok(bytes)
+    }
+}
+impl RegisterBus for SerialBus {
+    fn reset_turns(&mut self, id: u8) -> Result<()> {
+        //Compatible: FT-SCS 0x0A clears full-angle tracking; 0x06 is NOT this command.
+        self.port
+            .clear(serialport::ClearBuffer::Input)
+            .map_err(|e| fail(e.to_string()))?;
+        self.port
+            .write_all(&reset_turns_packet(id))
+            .map_err(|e| fail(e.to_string()))?;
+        self.port.flush().map_err(|e| fail(e.to_string()))?;
+        // Drain an optional ACK. The caller verifies position, offset and all-off.
+        std::thread::sleep(Duration::from_millis(150));
+        self.port
+            .clear(serialport::ClearBuffer::Input)
+            .map_err(|e| fail(e.to_string()))
+    }
+    fn read(&mut self, id: u8, address: u8, length: u8) -> Result<Vec<u8>> {
+        self.read_register(id, address, length, false)
+    }
+    fn read_shutdown_register(&mut self, id: u8, address: u8, length: u8) -> Result<Vec<u8>> {
+        shutdown_register(address, length)?;
+        self.read_register(id, address, length, true)
     }
     fn sync_read(&mut self, ids: &[u8], address: u8, length: u8) -> Result<Vec<Vec<u8>>> {
         let replies = self

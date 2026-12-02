@@ -603,7 +603,7 @@ mod tests {
         assert_eq!(c.status.settings[0].direction, Some(1));
         assert_eq!(c.status.settings[0].min_ticks, Some(1864));
         assert_eq!(c.status.settings[0].max_ticks, Some(2187));
-        assert!(c.status.settings[0].checked_target(2308).is_err());
+        c.status.settings[0].checked_target(2308).unwrap();
     }
     #[test]
     fn single_side_at_internal_boundary_can_save_direction_and_endpoints() {
@@ -771,7 +771,7 @@ mod tests {
         assert_eq!(committed[2].zero_ticks, Some(2048));
         assert!(c.status.settings[2].zero_ticks.unwrap() > c.status.settings[2].max_ticks.unwrap());
         assert!(reference_target(c.status.settings[2], DEFAULT_POSITION[2]).is_ok());
-        assert!(c.status.settings[2].checked_target(2200).is_err());
+        c.status.settings[2].checked_target(2200).unwrap();
     }
     #[test]
     fn invalid_direction_evidence_does_not_write_a_profile() {

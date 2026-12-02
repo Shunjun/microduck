@@ -8,6 +8,17 @@ use crate::{io::Result, model::NUM_JOINTS};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+// HD1910 HLS firmware register 58: 0.732 RPM/unit; register 69: 6.5 mA/unit.
+// Source: https://ftservo.github.io/ftservo-wiki/reference/parameter/memory-hls/
+pub const SPEED_RAD_S_PER_UNIT: f64 = 0.732 * std::f64::consts::TAU / 60.;
+pub const CURRENT_MA_PER_UNIT: f64 = 6.5;
+fn default_speed_unit() -> f64 {
+    SPEED_RAD_S_PER_UNIT
+}
+fn default_current_unit() -> f64 {
+    CURRENT_MA_PER_UNIT
+}
+
 /// Joint order must be exactly crate::JOINT_NAMES; IDs may differ from the original robot.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -49,13 +60,11 @@ impl JointCalibration {
         self.validate()?;
         let ticks = f64::from(self.zero_ticks)
             + radians * f64::from(self.direction) * 4096.0 / std::f64::consts::TAU;
-        // Check before rounding: rounding must not disguise an out-of-range command.
-        if !ticks.is_finite()
-            || ticks < f64::from(self.min_ticks)
-            || ticks > f64::from(self.max_ticks)
-        {
+        // Mechanical limits are enforced by the servo's EEPROM settings, not here.
+        // Check the register representation before rounding or casting instead.
+        if !ticks.is_finite() || !(-32767.0..=32767.0).contains(&ticks) {
             return Err(fail(format!(
-                "target outside safe range for servo {}",
+                "target outside signed register range for servo {}",
                 self.id
             )));
         }
@@ -71,8 +80,11 @@ pub struct Config {
     pub joints: [JointCalibration; NUM_JOINTS],
     /// Sensor-to-trunk quaternion `[w,x,y,z]`, measured for this assembly.
     pub imu_mount: [f64; 4],
-    /// HD1910 speed/current units must be measured or confirmed by its datasheet.
+    //Compatible: retain explicit existing unit overrides; missing values use the
+    // model protocol constants rather than blocking commissioning for manual input.
+    #[serde(default = "default_speed_unit")]
     pub speed_rad_s_per_unit: f64,
+    #[serde(default = "default_current_unit")]
     pub current_ma_per_unit: f64,
 }
 impl Config {

@@ -62,7 +62,7 @@ export function ImuCalibration({ session, saved }: ImuCalibrationProps) {
       }
     })
   }
-  return <Panel title="身体 IMU · 姿态标定" description={showPoses ? "扶稳整只鸭子，按直立、前倾、左倾依次摆放，每个姿态保持静止至少 2 秒后点击校准。最后一步自动计算并保存安装方向。" : "按图示让身体直立，保持静止至少 2 秒，再点击调平并保存。"}>
+  return <Panel title="身体 IMU · 姿态标定" description={showPoses ? "按直立、前倾、左倾依次摆放，点击校准采集当前姿态。最后一步自动计算并保存安装方向。" : "按图示让身体直立，点击调平并保存当前姿态。"}>
     <FieldGroup>
       <p className="text-sm text-muted-foreground">{state?.imu ? '身体 IMU 在线 · gyro ' + state.imu.gyro.map(v => v.toFixed(3)).join(' / ') + ' rad/s' : '等待身体 IMU 数据'}</p>
       {existing && !showPoses && <DuckPose pose="upright" />}
@@ -80,7 +80,7 @@ export function ImuCalibration({ session, saved }: ImuCalibrationProps) {
           return <section key={pose} className="flex flex-col gap-3 rounded-xl border bg-gradient-to-b from-muted/40 to-background p-4">
             <div className="flex items-center justify-between gap-2"><h3 className="text-sm font-medium">{index + 1} · {label}</h3>{complete && <Badge variant="secondary">已采集</Badge>}</div>
             <DuckPose pose={pose} />
-            <p className="min-h-16 text-sm text-muted-foreground">{instruction}保持静止后点击。</p>
+            <p className="min-h-16 text-sm text-muted-foreground">{instruction}摆到图示姿态后点击校准。</p>
             <Button variant={complete ? 'outline' : 'default'} disabled={disabled || !previousReady} onClick={() => void capture(pose)}>{complete ? '重新校准' : '校准'}</Button>
           </section>
         })}

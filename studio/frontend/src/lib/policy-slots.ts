@@ -10,6 +10,13 @@ export const policySlots = [
   ['roulade', '前滚翻', '执行一次前滚翻'],
 ] as const
 
+export function policyError(error?: string | null) {
+  if (!error) return undefined
+  const missing = /^model not specified: (\w+)$/.exec(error)
+  if (missing) return `未指定${policySlots.find(([slot]) => slot === missing[1])?.[1] ?? missing[1]}模型`
+  return error
+}
+
 export function modelsForSlot(entries: Entry[], slot: string) {
   return entries.filter(({ manifest: m }) => {
     if (m.slot !== slot) return false

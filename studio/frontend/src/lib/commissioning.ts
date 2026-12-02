@@ -33,6 +33,22 @@ export async function saveAndVerifyPort({ save, hardware, probe, wait = () => ne
 export const demoDegrees = (index: number) => index === 9 ? 5 : 10
 export const DIRECTION_MIN_TICKS = 8
 export const configuredDirection = (direction?: number | null): 1 | -1 => direction === -1 ? -1 : 1
+// Backend `direction` remains the raw encoder-to-RL multiplier. UI installation
+// direction is relative to the standard assembly, never the encoder sign alone.
+export function standardEncoderDirection(driver: string | undefined, id: number): 1 | -1 {
+  // Standard assembly: reference directions.json records all 15 HD1910 signs -1.
+  // Our mouth preview axis was subsequently reversed to make positive mean open,
+  // so ID 34 has the opposite baseline to that reference. XL330 is unchanged.
+  const ids = [20, 21, 22, 23, 24, 30, 31, 32, 33, 34, 10, 11, 12, 13, 14]
+  return driver === 'feetech1910' && ids.includes(id) && id !== 34 ? -1 : 1
+}
+export function installationDirection(direction: number | null | undefined, driver: string | undefined, id: number): 1 | -1 | null {
+  if (direction !== 1 && direction !== -1) return null
+  return direction * standardEncoderDirection(driver, id) as 1 | -1
+}
+export function encoderDirection(installation: 1 | -1, driver: string | undefined, id: number): 1 | -1 {
+  return installation * standardEncoderDirection(driver, id) as 1 | -1
+}
 // The symmetric CAD reverses model angles across the two legs, not encoder directions.
 export const directionDemoSign = (index: number): 1 | -1 => index >= 10 ? -1 : 1
 export interface DirectionCalibration { jointId: number; startTicks: number; demonstrationSign: 1 | -1 }
@@ -146,14 +162,11 @@ interface LimitMoveInput {
 export function limitMoveRequest({ state, fresh, id, ticks, endpoints, reference, validEndpoints }: LimitMoveInput) {
   const problem = jointMotionProblem(state, fresh, id)
   if (problem) throw Error(problem)
-  const reading = state.readings.find(reading => reading.id === id)
   const [min_ticks, max_ticks] = endpoints
   if (!validEndpoints || endpoints.length !== 2 || min_ticks >= max_ticks || !validGuidedEndpoints(min_ticks, max_ticks, reference))
     throw Error('请先设置包含标准姿态的有效限位')
   if (min_ticks < 0 || max_ticks > 4095) throw Error('当前预览限位必须在 0～4095 刻度范围内')
-  if (reading!.ticks! < min_ticks || reading!.ticks! > max_ticks) throw Error('请先将当前关节摆回限位区间内')
   if (!Number.isInteger(ticks) || ticks < 0 || ticks > 4095) throw Error('移动目标必须在 0～4095 刻度范围内')
-  if (ticks < min_ticks || ticks > max_ticks) throw Error('移动目标超出当前限位')
   return { id, ticks, min_ticks, max_ticks }
 }
 

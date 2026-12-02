@@ -4490,6 +4490,7 @@ fn run_policy(
     let changing = slots_the_request_changes(&before, &slots, path.as_deref());
 
     let requested = proto::LoadPolicyParams {
+        bindings: None,
         // One slot names itself; a whole reset names none, which is how the daemon tells "put
         // this slot back" from "put everything back".
         slot: (slots.len() == 1).then(|| slots[0].as_str().to_owned()),
@@ -6638,6 +6639,7 @@ mod tests {
 
     fn slot_state(slot: Slot, path: Option<&str>, overridden: bool) -> proto::PolicySlot {
         proto::PolicySlot {
+            available: path.is_some(),
             slot: slot.as_str().to_owned(),
             path: path.map(str::to_owned),
             origin: path.map(|_| "local".to_owned()),

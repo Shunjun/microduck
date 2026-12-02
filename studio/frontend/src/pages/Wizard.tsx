@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowLeft, ArrowRight } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { FieldGroup } from '@/components/ui/field'
 import { Badge } from '@/components/ui/badge'
 import {
   DebugNotices,
@@ -11,14 +10,14 @@ import {
 } from '@/components/DebugControls'
 import { HardwareForm } from '@/components/HardwareForm'
 import type { SettingsSectionHandle } from '@/components/HardwareSettings'
-import { Heading, Panel, Problem, TextField, useFeedback } from '@/components/StudioUI'
+import { Heading, Panel, Problem, useFeedback } from '@/components/StudioUI'
 import {
   canStartServoCheck,
   finishProblems,
   reusablePose,
   reusableImu,
 } from '@/lib/calibration'
-import { useDebug, type DebugSession } from '@/lib/session'
+import { useDebug } from '@/lib/session'
 import { robot } from '@/lib/api'
 import type { Hardware } from '@/lib/model'
 import { JointGuide, ReferenceCapture } from '@/components/CommissioningSteps'
@@ -27,59 +26,6 @@ import { guidedJointsReady, servoResponseCount, saveAndVerifyPort, startZeroCali
 const steps = ['串口验证', '标准零点', '方向与限位', '身体 IMU', '检查并完成']
 const serialKey = (info: Hardware | null) => info ? JSON.stringify([info.configured_driver, info.configured_port, info.active_driver, info.effective_port]) : ''
 
-function UnitSettings({ session }: { session: DebugSession }) {
-  const { state, busy, run } = session
-  const [speed, setSpeed] = useState<string | null>(null)
-  const [current, setCurrent] = useState<string | null>(null)
-  const { act } = useFeedback()
-  const speedValue = speed ?? String(state?.speed_rad_s_per_unit ?? '')
-  const currentValue = current ?? String(state?.current_ma_per_unit ?? '')
-  return (
-    <Panel
-      title="确认设备换算单位"
-      description="使用该舵机型号已核实的单位。两项均需为正数，缺少任一项将无法完成标定。"
-    >
-      <form
-        onSubmit={(e) => {
-          e.preventDefault()
-          void act(async () => {
-            const s = Number(speedValue),
-              c = Number(currentValue)
-            if (!Number.isFinite(s) || !Number.isFinite(c) || s <= 0 || c <= 0)
-              throw Error('请输入两个已确认的正数')
-            await run('units', { speed_rad_s_per_unit: s, current_ma_per_unit: c })
-            setSpeed(null)
-            setCurrent(null)
-          }, '速度和电流单位已暂存')
-        }}
-      >
-        <FieldGroup>
-          <div className="grid gap-4 sm:grid-cols-2">
-            <TextField
-              label="速度（rad/s 每原始单位）"
-              type="number"
-              step="any"
-              value={speedValue}
-              onChange={(e) => setSpeed(e.target.value)}
-              required
-            />
-            <TextField
-              label="电流（mA 每原始单位）"
-              type="number"
-              step="any"
-              value={currentValue}
-              onChange={(e) => setCurrent(e.target.value)}
-              required
-            />
-          </div>
-          <Button className="self-start" disabled={!state?.active || busy}>
-            暂存换算单位
-          </Button>
-        </FieldGroup>
-      </form>
-    </Panel>
-  )
-}
 interface WizardProps {
   info: Hardware | null
   refresh: () => Promise<void>
@@ -188,14 +134,13 @@ export function Wizard({ info, refresh, done }: WizardProps) {
     {step === 2 && <>
       <JointGuide session={session} driver={info?.active_driver} />
       <p className="text-sm text-muted-foreground">已暂存 {state?.joint_calibrated.filter(Boolean).length ?? 0} / 15 个关节（包括镜像项）。</p>
-      <JointTable session={session} edit={false} />
+      <JointTable session={session} driver={info?.active_driver} edit={false} />
     </>}
     {step === 3 && <>
       <ImuCalibration session={session} saved={() => setImuSaved(true)} />
       {!imuSaved && state && reusableImu(state) && <Button variant="outline" className="self-start" onClick={() => setImuSaved(true)}>沿用已保存的身体 IMU 标定</Button>}
     </>}
     {step === 4 && <>
-      <UnitSettings session={session} />
       <Panel title="完成前检查" description="校验本轮暂存标定，完成后统一写入配置并保持卸力。">
         {problems.length ? <ul className="list-disc pl-5 text-sm">{problems.map(p => <li key={p}>{p}</li>)}</ul> : <p className="text-sm">标定数据已暂存，完成后才写入配置。</p>}
         <Problem>{finishError || (state ? state.calibration_error : info?.calibration_error)}</Problem>

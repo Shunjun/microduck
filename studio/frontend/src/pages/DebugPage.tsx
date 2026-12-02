@@ -13,7 +13,7 @@ import {
 } from '@/components/DebugControls'
 import { PoseView } from '@/components/PoseView'
 import { debugPose } from '@/lib/calibration'
-import { useDebug } from '@/lib/session'
+import { useDebug, useHardware } from '@/lib/session'
 
 export function DebugPage({
   settingsOnly = false,
@@ -23,6 +23,7 @@ export function DebugPage({
   initial?: string
 }) {
   const session = useDebug()
+  const { info } = useHardware()
   const { state, run, busy } = session
   const [selected, setSelected] = useState(0)
   const [page, setPage] = useState(initial === 'calibration' ? 'calibration' : 'debug')
@@ -92,6 +93,7 @@ export function DebugPage({
             />
           )}
           <JointTable
+            driver={info?.active_driver}
             session={session}
             selected={settingsOnly ? undefined : selected}
             onSelect={settingsOnly ? undefined : setSelected}

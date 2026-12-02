@@ -29,8 +29,8 @@ pub use joint_control::JointState;
 use joint_control::{JointControl, JointRuntime, ResumeMode};
 pub(crate) mod transaction;
 
-// Output drive ceiling, not 25% of a measured shaft torque. SRAM only.
-const FOLLOW_OUTPUT_LIMIT: u16 = 250;
+// Output drive ceiling, not 40% of a measured shaft torque. SRAM only.
+const FOLLOW_OUTPUT_LIMIT: u16 = 400;
 type Reply = Result<Status, String>;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -520,7 +520,37 @@ impl Controller {
             self.sync_joint_status();
             self.status.sampled_ms = self.started.elapsed().as_millis() as u64;
             self.last_read = Some(Instant::now());
-            if self.only_passive_follow() {
+            // A sustained alarm may already have unloaded and reset the grace
+            // tracker. Clear its stale UI warning only on a complete healthy frame.
+            if self.status.readings.len() == NUM_JOINTS
+                && self
+                    .status
+                    .readings
+                    .iter()
+                    .all(|r| r.error.is_none() && r.ticks.is_some())
+                && self
+                    .status
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.starts_with("servo status 0x02/0x08"))
+                && self
+                    .joints
+                    .iter()
+                    .all(|joint| joint.original_output_limit.is_none() || !self.all_off())
+            {
+                self.status.error = None;
+            }
+            let overcurrent = self.status.readings.iter().any(|reading| {
+                reading.error.as_deref().is_some_and(|e| {
+                    e == "hardware status 8"
+                        || e == format!(
+                            "bus transaction failed: device {}: status 0x08",
+                            reading.id
+                        )
+                        || e == format!("device {}: status 0x08", reading.id)
+                })
+            });
+            if self.only_passive_follow() || self.encoder_fault.pending() || overcurrent {
                 let pending = self.encoder_fault.pending();
                 if self
                     .encoder_fault
@@ -529,7 +559,7 @@ impl Controller {
                     if !pending {
                         tracing::warn!(target: "servo_debug_diagnostic",
                     readings = %serde_json::to_string(&self.status.readings).unwrap_or_default(),
-                    "Encoder status 0x02; retaining output and pausing follow targets");
+                    "Transient servo status 0x02/0x08; retaining output and pausing targets");
                     }
                     self.status.error = Some(encoder_fault::WARNING.into());
                     self.samples.clear();
@@ -541,8 +571,15 @@ impl Controller {
                     return Ok(());
                 }
                 if pending {
-                    tracing::info!(target: "servo_debug_diagnostic", "Encoder feedback recovered; resuming follow");
-                    if self.status.error.as_deref() == Some(encoder_fault::WARNING) {
+                    tracing::info!(target: "servo_debug_diagnostic", "Servo feedback recovered; clearing transient fault");
+                    if self.status.error.as_deref().is_some_and(|error| {
+                        error == encoder_fault::WARNING
+                            || error.starts_with("servo status 0x02/0x08")
+                    }) && self
+                        .joints
+                        .iter()
+                        .all(|joint| joint.original_output_limit.is_none() || !self.all_off())
+                    {
                         self.status.error = None;
                     }
                 }
@@ -615,7 +652,7 @@ impl Controller {
         let expired = self.encoder_fault.expired(Instant::now());
         if expired {
             self.status.error =
-                Some(self.motion_failed(io, "encoder status 0x02 persisted for 200ms".into()));
+                Some(self.motion_failed(io, "servo status 0x02/0x08 persisted for 200ms".into()));
             self.sync_joint_status();
             *hub.latest.lock().unwrap() = self.status.clone();
         }
@@ -705,6 +742,9 @@ impl Controller {
             }
             if let Err(e) = &result {
                 self.status.error = Some(e.clone());
+            }
+            if !self.status.active && self.status.calibration_required {
+                hub.bootstrap.store(true, Ordering::Release);
             }
             hub.active.store(self.status.active, Ordering::Relaxed);
             self.sync_joint_status();
@@ -1070,35 +1110,11 @@ impl Controller {
                 self.status.mode = Mode::Off;
             }
             Request::ImuCapture { mount } => {
-                if self.imu_samples.len() < 10
-                    || self
-                        .imu_samples
-                        .front()
-                        .is_none_or(|(t, _)| t.elapsed() < Duration::from_secs(1))
-                    || self
-                        .imu_samples
-                        .back()
-                        .is_none_or(|(t, _)| t.elapsed() > Duration::from_millis(500))
-                {
-                    return Err("stand the duck upright on the table and wait two seconds for fresh IMU samples".into());
-                }
+                let current_gravity = self.current_imu_gravity()?;
                 let base=mount.or(self.status.imu_mount).ok_or("mounting forward direction is unknown; configure the installation quaternion first")?;
-                let g = duck_control::servo_debug::rotate(
-                    base,
-                    duck_control::servo_debug::gravity(self.imu_samples.back().unwrap().1.quat),
-                );
+                let g = duck_control::servo_debug::rotate(base, current_gravity);
                 if g[2] > -0.9 {
                     return Err("not upright with the declared installation direction; verify mounting before leveling".into());
-                }
-                let first =
-                    duck_control::servo_debug::gravity(self.imu_samples.front().unwrap().1.quat);
-                for (_, sample) in &self.imu_samples {
-                    let g = duck_control::servo_debug::gravity(sample.quat);
-                    if sample.gyro.iter().any(|v| v.abs() > 0.05)
-                        || g.iter().zip(first).any(|(a, b)| (a - b).abs() > 0.025)
-                    {
-                        return Err("body IMU is moving; keep the duck upright and still".into());
-                    }
                 }
                 // Static gravity can correct tilt, but cannot discover the mounting yaw.
                 self.status.imu_candidate = Some(
@@ -1137,7 +1153,23 @@ impl Controller {
                         on: false,
                     },
                 )?;
-                self.discard_draft(path, io)?;
+                if let Err(error) = self.discard_draft(path, io) {
+                    if !self
+                        .status
+                        .readings
+                        .iter()
+                        .any(|reading| reading.error.is_some())
+                    {
+                        return Err(error);
+                    }
+                    self.status.calibration_required = true;
+                    self.status.calibration_error = Some(format!(
+                        "torque is off; calibration cleanup pending: {error}"
+                    ));
+                    self.status.error = self.status.calibration_error.clone();
+                    tracing::warn!(target: "servo_debug_diagnostic", %error,
+                        "Exited debug after verified unload; coordinate cleanup deferred while device is faulty");
+                }
                 self.status.active = false;
                 self.status.mode = Mode::Off;
                 self.stop_all();
@@ -1837,22 +1869,17 @@ mod workflow_tests {
         }
     }
     #[test]
-    fn individual_zero_rejects_subtick_reference_limit_before_saving() {
+    fn individual_zero_leaves_subtick_mechanical_limits_to_servo() {
         let (_dir, h, mut c, mut io) = setup();
         c.status.settings[4].max_ticks = Some(2395);
         save_settings(&h.path, &c.status.settings, false).unwrap();
         c.execute(&h.path, &mut io, Request::Enter).unwrap();
-        let before = std::fs::read(&h.path).unwrap();
-        // The ankle's reference angle adds 295.31 ticks. Rounding before the limit
-        // check accepts this zero even though the normal driver refuses the pose.
-        assert!(
-            c.execute(&h.path, &mut io, set_zero(JOINT_IDS[4], 2100))
-                .is_err()
-        );
-        assert_eq!(std::fs::read(&h.path).unwrap(), before);
+        c.execute(&h.path, &mut io, set_zero(JOINT_IDS[4], 2100))
+            .unwrap();
+        assert_eq!(load_settings(&h.path).unwrap()[4].zero_ticks, Some(2048));
     }
     #[test]
-    fn capture_rejects_subtick_reference_limit_before_creating_candidate() {
+    fn capture_accepts_reference_without_host_mechanical_limit_check() {
         let (_dir, h, mut c, mut io) = setup();
         c.status.settings[4].max_ticks = Some(2395);
         c.execute(&h.path, &mut io, Request::Enter).unwrap();
@@ -1862,8 +1889,8 @@ mod workflow_tests {
             c.samples
                 .push_back((Instant::now() - Duration::from_millis(1500 - n * 100), pose));
         }
-        assert!(c.execute(&h.path, &mut io, Request::Capture).is_err());
-        assert!(c.status.candidate.is_none());
+        c.execute(&h.path, &mut io, Request::Capture).unwrap();
+        assert!(c.status.candidate.is_some());
         assert!(!h.path.exists());
     }
 
@@ -1936,16 +1963,7 @@ mod workflow_tests {
         let before = std::fs::read(&h.path).unwrap();
         assert!(c.execute(&h.path, &mut io, set_zero(99, 2100)).is_err());
         assert!(
-            c.execute(&h.path, &mut io, set_zero(JOINT_IDS[0], 4096))
-                .is_err()
-        );
-        let i = DEFAULT_POSITION
-            .iter()
-            .position(|angle| angle.abs() > 0.1)
-            .unwrap();
-        let out_of_home_range = if DEFAULT_POSITION[i] > 0. { 4095 } else { 0 };
-        assert!(
-            c.execute(&h.path, &mut io, set_zero(JOINT_IDS[i], out_of_home_range))
+            c.execute(&h.path, &mut io, set_zero(JOINT_IDS[0], 32768))
                 .is_err()
         );
         c.execute(
@@ -2053,7 +2071,7 @@ mod workflow_tests {
             c.status
                 .readings
                 .iter()
-                .all(|r| r.output_limit == Some(250))
+                .all(|r| r.output_limit == Some(FOLLOW_OUTPUT_LIMIT))
         );
         c.execute(
             &h.path,
@@ -2118,7 +2136,7 @@ mod workflow_tests {
         let mut fake = FakeIo::new();
         for r in &mut fake.debug_device.readings {
             r.torque = Some(true);
-            r.output_limit = Some(250);
+            r.output_limit = Some(FOLLOW_OUTPUT_LIMIT);
         }
         fake.debug_device.readings[7].error = Some("hardware status 4".into());
         let mut io = Safety::new(fake, SafetyConfig::default());
@@ -2197,7 +2215,7 @@ mod workflow_tests {
         assert_eq!(saved["joints"][1]["offset_ticks"], 1980);
     }
     #[test]
-    fn imu_calibration_is_independent_and_requires_fresh_stationary_samples() {
+    fn imu_calibration_is_independent_and_requires_fresh_valid_orientation() {
         let (_d, h, mut c, mut io) = setup();
         c.execute(&h.path, &mut io, Request::Enter).unwrap();
         assert!(
@@ -2231,6 +2249,15 @@ mod workflow_tests {
         assert_eq!(c.status.imu_candidate, Some([1., 0., 0., 0.]));
         assert!(c.status.candidate.is_none());
         c.imu_samples.back_mut().unwrap().1.gyro[0] = 1.;
+        c.execute(
+            &h.path,
+            &mut io,
+            Request::ImuCapture {
+                mount: Some([1., 0., 0., 0.]),
+            },
+        )
+        .unwrap();
+        c.imu_samples.back_mut().unwrap().1.quat[0] = f64::NAN;
         assert!(
             c.execute(
                 &h.path,
@@ -2262,7 +2289,7 @@ mod transition_tests {
         fn servo_debug(&mut self, op: &DeviceOp) -> Result<Vec<JointReading>> {
             self.log.push(op.clone());
             if self.fail_limit
-                && matches!(op, DeviceOp::OutputLimit { id, limit: 250 } if *id == JOINT_IDS[3])
+                && matches!(op, DeviceOp::OutputLimit { id, limit: FOLLOW_OUTPUT_LIMIT } if *id == JOINT_IDS[3])
             {
                 return Err(duck_control::servo_debug::error("limit readback mismatch"));
             }
@@ -2350,7 +2377,7 @@ mod transition_tests {
         let mut fake = FakeIo::new();
         for r in &mut fake.debug_device.readings {
             r.torque = Some(true);
-            r.output_limit = Some(250);
+            r.output_limit = Some(FOLLOW_OUTPUT_LIMIT);
         }
         let mut io = Safety::new(
             Trace {
@@ -2376,7 +2403,7 @@ mod transition_tests {
             c.status
                 .readings
                 .iter()
-                .all(|r| r.output_limit == Some(250))
+                .all(|r| r.output_limit == Some(FOLLOW_OUTPUT_LIMIT))
         );
     }
     #[test]

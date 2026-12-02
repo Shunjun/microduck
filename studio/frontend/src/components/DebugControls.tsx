@@ -22,7 +22,7 @@ import { PoseView } from './PoseView'
 import { JointModeControl } from './JointModeControl'
 import { JointAngleMove } from './JointAngleMove'
 import { canEditZero, jointLimits, POSITION_MIN_TICKS, POSITION_MAX_TICKS } from '@/lib/calibration'
-import { referenceOffsetDegrees, debugModeRequest, setDebugEnabled, jointMotionProblem, uniformJointMode, applyDebugGain } from '@/lib/commissioning'
+import { installationDirection, encoderDirection, referenceOffsetDegrees, debugModeRequest, setDebugEnabled, jointMotionProblem, uniformJointMode, applyDebugGain } from '@/lib/commissioning'
 
 interface SessionProps {
   session: DebugSession
@@ -118,13 +118,14 @@ function Modes({ session, needsReference = false }: ModesProps) {
 }
 
 interface TableProps {
+  driver: string | undefined
   session: DebugSession
   selected?: number
   onSelect?: (i: number) => void
   edit?: boolean
   applied?: (value: boolean, changed?: boolean) => void
 }
-export function JointTable({ session, selected, onSelect, edit = true, applied }: TableProps) {
+export function JointTable({ session, driver, selected, onSelect, edit = true, applied }: TableProps) {
   const { state, run, busy } = session
   const { act } = useFeedback()
   const [draft, setDraft] = useState<Record<number, Partial<Joint>>>({})
@@ -171,13 +172,11 @@ export function JointTable({ session, selected, onSelect, edit = true, applied }
             {[
               '关节 / ID',
               '编码器',
-              '目标角度（模型 0°）',
-              '运行模式 / 扭矩',
               'P',
               '输出上限',
               '电压 / 温度',
               '零位',
-              '方向', '最小位置', '最大位置',
+              '方向', '限位范围', '目标角度（模型 0°）', '运行模式 / 扭矩',
             ].map((v) => (
               <TableHead key={v}>{v}</TableHead>
             ))}
@@ -213,11 +212,6 @@ export function JointTable({ session, selected, onSelect, edit = true, applied }
                   </small>}
                   {!state.reference_ticks && <small className="block text-xs text-muted-foreground">{angle}</small>}
                 </TableCell>
-                <TableCell><JointAngleMove session={session} index={i} /></TableCell>
-                <TableCell>
-                  <JointModeControl session={session} id={j.id} label={labels[i]} />
-                  <small className="text-xs text-muted-foreground">{r?.torque == null ? '扭矩未知' : r.torque ? '已使能' : '已卸力'}</small>
-                </TableCell>
                 <TableCell>{r?.p ?? '—'}</TableCell>
                 <TableCell>{r?.output_limit == null ? '—' : (r.output_limit / 10).toFixed(1) + '%'}</TableCell>
                 <TableCell>
@@ -230,19 +224,22 @@ export function JointTable({ session, selected, onSelect, edit = true, applied }
                     <TableCell>
                       <Choice
                         compact
-                        disabled={rowDisabled}
+                        disabled={rowDisabled || !driver}
                         label={labels[i] + '方向'}
-                        value={String(j.direction ?? 'unset')}
+                        value={String(installationDirection(j.direction, driver, j.id) ?? 'unset')}
                         options={[
                           ['unset', '未设置'],
                           ['1', '正向'],
                           ['-1', '反向'],
                         ]}
-                        onChange={(v) => set(j.id, { direction: v === 'unset' ? null : Number(v) })}
+                        onChange={(v) => set(j.id, { direction: v === 'unset' ? null : encoderDirection(v === '1' ? 1 : -1, driver, j.id) })}
                       />
                     </TableCell>
+                    <TableCell>
+                      <div className="flex flex-col gap-1.5">
                     {(['min_ticks', 'max_ticks'] as const).map((key, k) => (
-                      <TableCell key={key}>
+                      <div key={key} className="flex items-center gap-2">
+                        <span className="text-xs text-muted-foreground">{k ? '最大' : '最小'}</span>
                         <Input
                           type="number"
                           min={POSITION_MIN_TICKS}
@@ -259,16 +256,27 @@ export function JointTable({ session, selected, onSelect, edit = true, applied }
                             })
                           }
                         />
-                      </TableCell>
+                      </div>
                     ))}
+                      </div>
+                    </TableCell>
                   </>
                 ) : <>
-                  <TableCell>{j.direction === 1 ? '正向' : j.direction === -1 ? '反向' : '未确认'}{state.mirrored?.[i] && <small className="block text-xs text-muted-foreground">镜像推导</small>}</TableCell>
-                  {(['min_ticks', 'max_ticks'] as const).map(key => <TableCell key={key}>
-                    {j[key] ?? '—'}
-                    {state.reference_ticks && <small className="block text-xs text-muted-foreground">{referenceOffsetDegrees(j[key], state.reference_ticks[i], j.direction)?.toFixed(2) ?? '—'}°</small>}
-                  </TableCell>)}
+                  <TableCell>{!driver ? '—' : installationDirection(j.direction, driver, j.id) === 1 ? '正向' : j.direction != null ? '反向' : '未确认'}{state.mirrored?.[i] && <small className="block text-xs text-muted-foreground">镜像推导</small>}</TableCell>
+                  <TableCell>
+                    <span className="whitespace-nowrap font-mono tabular-nums">{j.min_ticks ?? '—'} ～ {j.max_ticks ?? '—'}</span>
+                    {state.reference_ticks && <small className="block whitespace-nowrap text-xs text-muted-foreground">
+                      {referenceOffsetDegrees(j.min_ticks, state.reference_ticks[i], j.direction)?.toFixed(2) ?? '—'}° ～ {referenceOffsetDegrees(j.max_ticks, state.reference_ticks[i], j.direction)?.toFixed(2) ?? '—'}°
+                    </small>}
+                  </TableCell>
                 </>}
+                <TableCell><JointAngleMove session={session} index={i} /></TableCell>
+                <TableCell>
+                  <div className="flex items-center gap-2">
+                    <JointModeControl session={session} id={j.id} label={labels[i]} />
+                    <small className="whitespace-nowrap text-xs text-muted-foreground">{r?.torque == null ? '扭矩未知' : r.torque ? '已使能' : '已卸力'}</small>
+                  </div>
+                </TableCell>
               </TableRow>
             )
           })}
@@ -356,8 +364,7 @@ export function JointEditor({ session, index, onIndex }: JointEditorProps) {
   const disabled = busy || !state!.active
   const motionProblem = jointMotionProblem(state!, fresh, j.id)
   const positionDisabled = disabled || !!motionProblem
-  const min = j.min_ticks ?? POSITION_MIN_TICKS,
-    max = j.max_ticks ?? POSITION_MAX_TICKS
+  const min = 0, max = 4095
   const validTicks =
     ticks !== '' && Number.isInteger(Number(ticks)) && Number(ticks) >= min && Number(ticks) <= max
   return (
@@ -385,7 +392,7 @@ export function JointEditor({ session, index, onIndex }: JointEditorProps) {
           />
         )}
         <Button
-          disabled={positionDisabled || j.min_ticks == null || j.max_ticks == null || !validTicks}
+          disabled={positionDisabled || !validTicks}
           onClick={() =>
             act(
               () => run('position', { id: j.id, ticks: Number(ticks) }),

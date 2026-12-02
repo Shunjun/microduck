@@ -897,6 +897,7 @@ mod tests {
                 skill: "polite-bow".to_owned(),
             }),
             proto::Call::RobotLoadPolicy(proto::LoadPolicyParams {
+                bindings: None,
                 slot: Some("walk".to_owned()),
                 path: Some("/opt/robot/policies/current/alpha_walking.onnx".to_owned()),
             }),
