@@ -316,16 +316,20 @@ fn target_packet_is_little_endian_ordered_and_atomic() {
     let ids = [3, 8];
     let mut mock = MockBus::identified(&ids);
     mock.push(
-        Request::Write(ids.to_vec(), 42, vec![vec![0, 12], vec![0, 4]]),
+        Request::Write(ids.to_vec(), 42, vec![vec![0, 14], vec![0, 2]]),
         Ok(vec![]),
     );
     let mut bus = FeetechBus::new(mock, ids.to_vec(), [1., 0., 0., 0.]).unwrap();
     let calibration = [joint(3), joint(8)];
     assert!(bus.write_positions(&calibration, &[0., f64::NAN]).is_err());
-    assert!(bus.write_positions(&calibration, &[0., 10.]).is_err());
+    assert!(bus.write_positions(&calibration, &[0., 100.]).is_err());
+    // Goals beyond the stored mechanical interval are left to the servo, not rejected here.
     bus.write_positions(
         &calibration,
-        &[std::f64::consts::FRAC_PI_2, -std::f64::consts::FRAC_PI_2],
+        &[
+            3. * std::f64::consts::FRAC_PI_4,
+            -3. * std::f64::consts::FRAC_PI_4,
+        ],
     )
     .unwrap();
     assert!(bus.bus.expected.is_empty());
@@ -527,6 +531,7 @@ fn debug_output_limit_uses_ram_and_verifies_readback() {
     use crate::servo_debug::{DeviceOp, SimDevice};
     let mut settings = SimDevice::default().joints;
     let mut mock = MockBus::default();
+    mock.push(Request::Read(20, 40, 1), Ok(vec![vec![1]]));
     mock.push(Request::Read(20, 3, 2), Ok(vec![vec![10, 31]]));
     mock.push(Request::Read(20, 33, 1), Ok(vec![vec![4]]));
     mock.push(Request::Write(vec![20], 48, vec![vec![50, 0]]), Ok(vec![]));
@@ -555,6 +560,7 @@ fn debug_output_limit_uses_ram_and_verifies_readback() {
 fn debug_output_limit_rejects_mismatched_readback() {
     use crate::servo_debug::{DeviceOp, SimDevice};
     let mut mock = MockBus::default();
+    mock.push(Request::Read(20, 40, 1), Ok(vec![vec![1]]));
     mock.push(Request::Read(20, 3, 2), Ok(vec![vec![10, 31]]));
     mock.push(Request::Read(20, 33, 1), Ok(vec![vec![4]]));
     mock.push(Request::Write(vec![20], 48, vec![vec![250, 0]]), Ok(vec![]));

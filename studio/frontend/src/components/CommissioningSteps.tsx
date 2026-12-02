@@ -10,7 +10,7 @@ import { Choice, Panel, Problem, useFeedback } from './StudioUI'
 import { PoseView } from './PoseView'
 import { JointModeControl } from './JointModeControl'
 import { labels, jointDisplayOrder, nextGuidedJoint } from '@/lib/motion'
-import { demoDegrees, demoPose, configuredDirection, directionDemoSign, beginDirectionCalibration, confirmDirectionCalibration, referenceOffsetDegrees, validGuidedEndpoints, limitMoveRequest, type DirectionCalibration } from '@/lib/commissioning'
+import { demoDegrees, demoPose, standardEncoderDirection, installationDirection, encoderDirection, directionDemoSign, beginDirectionCalibration, confirmDirectionCalibration, referenceOffsetDegrees, validGuidedEndpoints, limitMoveRequest, type DirectionCalibration } from '@/lib/commissioning'
 import { POSITION_MIN_TICKS, POSITION_MAX_TICKS } from '@/lib/calibration'
 import type { DebugSession } from '@/lib/session'
 
@@ -131,7 +131,8 @@ export function JointGuide({ session, driver = 'feetech1910' }: StepProps) {
   const points = measurements[joint.id] ?? {}
   const referenceDegrees = state.reference[index] * 180 / Math.PI
   const reference = state.reference_ticks?.[index] ?? Math.round(2048 + state.reference[index] * 4096 / (2 * Math.PI))
-  const sign = configuredDirection(points.direction ?? joint.direction)
+  const sign = points.direction ?? joint.direction ?? standardEncoderDirection(driver, joint.id)
+  const installation = installationDirection(sign, driver, joint.id)
   const offset = reading?.ticks == null ? null : angleForTicks(reading.ticks, reference, referenceDegrees, sign)
   const jointState = state.joint_states.find(item => item.id === joint.id)
   const disabled = busy || jointState?.mode === 'moving' || !state.active || !fresh || reading?.ticks == null || !!reading.error
@@ -167,10 +168,10 @@ export function JointGuide({ session, driver = 'feetech1910' }: StepProps) {
           <FieldLegend variant="label">舵机方向</FieldLegend>
           <div className="flex flex-wrap items-center gap-3">
             <ToggleGroup type="single" variant="outline" size="sm" spacing={0} aria-label="舵机方向"
-              value={sign == null ? '' : String(sign)} disabled={busy || !state.active}
+              value={String(installation)} disabled={busy || !state.active}
               onValueChange={value => {
                 if (value !== '1' && value !== '-1') return
-                setSampling(null); update({ direction: value === '1' ? 1 : -1, limits: undefined })
+                setSampling(null); update({ direction: encoderDirection(value === '1' ? 1 : -1, driver, joint.id), limits: undefined })
               }}>
               <ToggleGroupItem value="1">正向</ToggleGroupItem>
               <ToggleGroupItem value="-1">反向</ToggleGroupItem>
@@ -194,33 +195,33 @@ export function JointGuide({ session, driver = 'feetech1910' }: StepProps) {
               }}>{sampling ? '确认' : '校准'}</Button>
             </div>
           </div>
-          {!sampling && <p className="text-xs leading-relaxed text-muted-foreground">已知方向可直接选择；不确定时点击校准，按模型箭头轻转后确认。</p>}
+          {!sampling && <p className="text-xs leading-relaxed text-muted-foreground">正向表示与 RL 标准装配一致，反向表示相反。已知方向可直接选择；不确定时按模型箭头校准。</p>}
           {sampling && <small className="text-xs text-muted-foreground">起点 {sampling.startTicks} 刻度 · 至少轻转 8 刻度（约 0.70°），无需回到零位</small>}
         </FieldSet>
         <FieldSet className="rounded-xl border p-4">
           <FieldLegend variant="label">安全限位</FieldLegend>
           <p className="text-sm text-muted-foreground">已预填仿真角度。摆到安全端点后记录，程序会相对标准姿态自动识别负向或正向限位。</p>
-          <div className="flex flex-col gap-3">
-            {limits.map((angle, i) => <Field key={i}>
+          <FieldGroup className="grid grid-cols-2 items-start gap-3">
+            {limits.map((angle, i) => <Field key={i} className="min-w-0">
               <FieldLabel htmlFor={`limit-${i}`}>{i === 0 ? '负向限位' : '正向限位'}（°）</FieldLabel>
-              <div className="flex items-center gap-2">
-              <Input id={`limit-${i}`} type="number" step="0.1" density="compact" value={Number.isFinite(angle) ? Number(angle.toFixed(2)) : ''}
+              <div className="flex min-w-0 items-center gap-2">
+              <Input className="min-w-0" id={`limit-${i}`} type="number" step="0.1" density="compact" value={Number.isFinite(angle) ? Number(angle.toFixed(2)) : ''}
                 disabled={disabled} onChange={event => {
                   const next: [number, number] = [...limits]
                   next[i] = event.target.value === '' ? NaN : Number(event.target.value)
                   update({ limits: next })
                 }} />
-              <Button size="sm" variant="outline" disabled={busy || !moveTargets[i]}
+              <Button size="sm" variant="outline" className="shrink-0" disabled={busy || !moveTargets[i]}
                 aria-label={`移动到${i === 0 ? '负向' : '正向'}限位位置`}
                 onClick={() => {
                   setSampling(null)
                   void act(() => run('move_to_limit', limitMoveRequest({ state, fresh, id: joint.id,
                     ticks: ticksForAngle(angle, reference, referenceDegrees, sign), endpoints, reference, validEndpoints })), '移动请求已接受，请观察关节回读')
-                }}>移动到此位置</Button>
+                }}>移动到此</Button>
               </div>
               <small className="text-xs text-muted-foreground">{Number.isFinite(angle) ? `${ticksForAngle(angle, reference, referenceDegrees, sign)} 刻度` : '请输入角度'}</small>
             </Field>)}
-          </div>
+          </FieldGroup>
           {jointState?.mode === 'off' && <small className="text-xs text-muted-foreground">启用固定保持或柔顺跟随后，可移动到输入的限位位置进行检查。</small>}
           <div className="flex flex-wrap gap-2">
             <Button size="sm" variant="outline" disabled={disabled} onClick={() => {

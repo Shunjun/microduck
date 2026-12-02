@@ -18,15 +18,13 @@ const complete = {
   current_ma_per_unit: 2,
 }
 
-test('completion requires 15 calibrated joints, confirmed IMU and both positive unit scales', () => {
+test('completion requires 15 calibrated joints and confirmed IMU; protocol units are driver-owned', () => {
   assert.deepEqual(finishProblems(complete), [])
+  assert.deepEqual(finishProblems({...complete, speed_rad_s_per_unit:null,current_ma_per_unit:null}), [])
   for (const fields of [
     { settings: [] },
     { settings: [...complete.settings.slice(1), { ...joint, zero_ticks: null }] },
     { imu_mount: null },
-    { speed_rad_s_per_unit: 0 },
-    { current_ma_per_unit: -1 },
-    { current_ma_per_unit: Infinity },
   ])
     assert.ok(finishProblems({ ...complete, ...fields }).length)
 })

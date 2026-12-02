@@ -1,4 +1,4 @@
-//! Stable pose capture and automatic sensor-to-body installation calibration.
+//! Current pose capture and automatic sensor-to-body installation calibration.
 use super::*;
 use duck_control::imu_calibration::{MountPose, MountSamples};
 
@@ -27,40 +27,20 @@ impl Progress {
     }
 }
 impl Controller {
-    fn stable_imu_gravity(&self) -> Result<[f64; 3], String> {
-        if self.status.imu_error.is_some()
-            || self.imu_samples.len() < 10
-            || self
-                .imu_samples
-                .front()
-                .is_none_or(|(t, _)| t.elapsed() < Duration::from_secs(1))
-            || self
-                .imu_samples
-                .back()
-                .is_none_or(|(t, _)| t.elapsed() > Duration::from_millis(500))
-        {
-            return Err("摆到图示姿态后，保持静止至少两秒，并等待新鲜的身体 IMU 数据".into());
+    pub(super) fn current_imu_gravity(&self) -> Result<[f64; 3], String> {
+        let (at, sample) = self.imu_samples.back().ok_or("请等待身体 IMU 的当前读数")?;
+        if self.status.imu_error.is_some() || at.elapsed() > Duration::from_millis(500) {
+            return Err("身体 IMU 读数已过期，请等待新鲜数据".into());
         }
-        let first = duck_control::servo_debug::gravity(self.imu_samples.front().unwrap().1.quat);
-        let mut sum = [0.; 3];
-        for (_, s) in &self.imu_samples {
-            let g = duck_control::servo_debug::gravity(s.quat);
-            if s.gyro.iter().any(|x| !x.is_finite() || x.abs() > 0.05)
-                || g.iter()
-                    .zip(first)
-                    .any(|(a, b)| !a.is_finite() || (a - b).abs() > 0.025)
-            {
-                return Err("身体仍在移动，请扶稳整只鸭子并保持图示姿态至少两秒".into());
-            }
-            for (total, v) in sum.iter_mut().zip(g) {
-                *total += v;
-            }
+        let norm = sample.quat.iter().map(|v| v * v).sum::<f64>();
+        if !norm.is_finite() || (norm - 1.).abs() > 0.01 {
+            return Err("身体 IMU 四元数无效".into());
         }
-        let norm = sum.iter().map(|v| v * v).sum::<f64>().sqrt();
-        if !norm.is_finite() || norm < 0.5 {
-            return Err("身体 IMU 重力方向无效".into());
-        }
-        Ok(sum.map(|v| v / norm))
+        // Capture the latest frame, not a stability window. Hand-held motion and
+        // angular velocity do not prevent the user from selecting a pose.
+        Ok(duck_control::servo_debug::gravity(
+            sample.quat.map(|v| v / norm.sqrt()),
+        ))
     }
     pub(super) fn capture_imu_pose<T: duck_control::RobotIo>(
         &mut self,
@@ -68,7 +48,7 @@ impl Controller {
         io: &mut duck_control::safety::Safety<T>,
         pose: MountPose,
     ) -> Result<(), String> {
-        let gravity = self.stable_imu_gravity()?;
+        let gravity = self.current_imu_gravity()?;
         let mut doc = self.document(path)?;
         let mut samples: MountSamples = if doc["commissioning_imu_samples"].is_null() {
             MountSamples::default()
@@ -219,7 +199,7 @@ mod tests {
         );
         assert!(!crate::hardware::initialized(&path));
         stationary(&mut c, upright);
-        c.imu_samples.back_mut().unwrap().1.gyro[0] = 1.;
+        c.imu_samples.back_mut().unwrap().1.quat[0] = f64::NAN;
         let saved_path = if checkpoint::pending(&path) {
             checkpoint::path(&path)
         } else {
@@ -239,6 +219,24 @@ mod tests {
         assert_eq!(std::fs::read(saved_path).unwrap(), saved);
         assert!(c.status.imu_calibration.complete);
     }
+    #[test]
+    fn current_pose_accepts_one_moving_frame_and_ignores_old_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = Controller::new(&Hub::new(dir.path().join("profile.json"), true, true));
+        c.status.imu_error = None;
+        c.imu_samples.push_back((
+            Instant::now(),
+            ImuReading {
+                quat: [1., 0., 0., 0.],
+                gyro: [1., 2., 3.],
+                counter: Some(1),
+            },
+        ));
+        assert_eq!(c.current_imu_gravity().unwrap(), [0., 0., -1.]);
+        c.imu_samples.back_mut().unwrap().0 = Instant::now() - Duration::from_secs(1);
+        assert!(c.current_imu_gravity().is_err());
+    }
+
     #[test]
     fn entering_debug_does_not_prepare_midpoint_or_enable_follow() {
         let dir = tempfile::tempdir().unwrap();

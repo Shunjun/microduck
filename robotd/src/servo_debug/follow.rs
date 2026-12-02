@@ -413,7 +413,7 @@ mod tests {
 
     fn push(c: &mut Controller, io: &mut Safety<Trace>, at: Instant) -> [i32; NUM_JOINTS] {
         let mut pose = c.positions().unwrap();
-        pose[0] += 24;
+        pose[0] += 32;
         c.status.readings[0].load_raw = Some(100);
         c.follow_tick(io, &pose, at).unwrap();
         c.follow_tick(io, &pose, at + Duration::from_millis(20))
@@ -695,7 +695,10 @@ mod tests {
         );
         assert!(matches!(
             log.borrow()[1],
-            DeviceOp::OutputLimit { id: 20, limit: 250 }
+            DeviceOp::OutputLimit {
+                id: 20,
+                limit: FOLLOW_OUTPUT_LIMIT
+            }
         ));
         assert_eq!(c.targets().unwrap()[0], f64::from(pose[0]));
         assert!(!c.status.follow_soft[0]);
@@ -816,7 +819,10 @@ mod tests {
             );
             assert!(matches!(
                 log.borrow()[1],
-                DeviceOp::OutputLimit { id: 20, limit: 250 }
+                DeviceOp::OutputLimit {
+                    id: 20,
+                    limit: FOLLOW_OUTPUT_LIMIT
+                }
             ));
             assert!(c.status.follow_soft.iter().all(|soft| !soft));
             assert!(c.status.moving);

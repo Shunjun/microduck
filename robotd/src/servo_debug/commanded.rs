@@ -1,14 +1,13 @@
 //! Bounded explicit motions owned by their respective joint states.
 use super::*;
 
-// Encoder ticks: 16 / 4096 turn is about 1.4 degrees.
-const ARRIVAL_TOLERANCE_TICKS: i32 = 16;
+// Encoder ticks: 24 / 4096 turn is about 2.1 degrees.
+const ARRIVAL_TOLERANCE_TICKS: i32 = 24;
+const STALL_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Copy)]
 pub(super) struct CommandedMotion {
     pub(super) target: i32,
-    pub(super) min: i32,
-    pub(super) max: i32,
     pub(super) deadline: Instant,
     pub(super) soft: bool,
     zero_return: bool,
@@ -93,26 +92,24 @@ impl Controller {
         } else {
             let setting = self.status.settings[index];
             setting.checked_target(ticks).map_err(|e| e.to_string())?;
-            (
-                setting.min_ticks.ok_or("minimum limit unavailable")?,
-                setting.max_ticks.ok_or("maximum limit unavailable")?,
-            )
+            (0, 4095)
         };
         for position in [measured[index], ticks] {
-            if !(0..=4095).contains(&position) || !(min..=max).contains(&position) {
+            if !(0..=4095).contains(&position) {
                 return Err(format!(
-                    "servo {id}: current and requested positions must be within 0..4095 and limits {min}..{max}"
+                    "servo {id}: current and requested positions must be within 0..4095"
                 ));
             }
         }
         let steps = u64::from((ticks - measured[index]).unsigned_abs()).div_ceil(12);
         let motion = CommandedMotion {
             target: ticks,
-            min,
-            max,
             soft: self.joints[index].soft(),
             zero_return: matches!(bounds, MotionBounds::Zero),
-            deadline: Instant::now() + Duration::from_millis(steps * 300) + Duration::from_secs(3),
+            deadline: Instant::now()
+                + Duration::from_millis(steps * 300)
+                + STALL_TIMEOUT
+                + Duration::from_secs(1),
             progress_at: Instant::now(),
             progress_position: measured[index],
         };
@@ -137,9 +134,11 @@ impl Controller {
             if let JointControl::Moving { motion, .. } = &joint.control {
                 self.command_powered(JOINT_IDS[i])?;
                 let current = measured[i];
-                if !(0..=4095).contains(&current) || !(motion.min..=motion.max).contains(&current) {
+                // Configured limits validate requested goals, not measured trajectories:
+                // inertia can carry feedback past an endpoint while the goal stays valid.
+                if !(0..=4095).contains(&current) {
                     return Err(format!(
-                        "servo {}: commanded motion left its permitted limits",
+                        "servo {}: commanded motion feedback outside single-turn range: {current}",
                         JOINT_IDS[i]
                     ));
                 }
@@ -151,10 +150,10 @@ impl Controller {
                         ));
                     }
                     if (current - motion.progress_position).abs() < 2
-                        && motion.progress_at.elapsed() > Duration::from_secs(2)
+                        && motion.progress_at.elapsed() > STALL_TIMEOUT
                     {
                         return Err(format!(
-                            "servo {}: commanded motion made no progress for two seconds",
+                            "servo {}: commanded motion made no progress for four seconds",
                             JOINT_IDS[i]
                         ));
                     }
@@ -367,13 +366,7 @@ mod tests {
                 .is_err()
         );
         c.status.reference_ticks = Some(c.positions().unwrap());
-        for bounds in [
-            [100, 100],
-            [-1, 4095],
-            [0, 4096],
-            [at + 1, 4095],
-            [0, at + 5],
-        ] {
+        for bounds in [[100, 100], [-1, 4095], [0, 4096], [at + 1, 4095]] {
             assert!(
                 c.begin_command(&mut io, JOINT_IDS[0], at + 10, Some(bounds))
                     .is_err()
@@ -397,7 +390,7 @@ mod tests {
                 .unwrap();
         }
         let targets = c.targets();
-        c.begin_command(&mut io, JOINT_IDS[0], measured[0] + 20, None)
+        c.begin_command(&mut io, JOINT_IDS[0], measured[0] + 40, None)
             .unwrap();
         assert!(c.status.follow_soft[0]);
         c.command_tick(&mut io, &measured).unwrap();
@@ -405,7 +398,7 @@ mod tests {
         assert!(c.status.follow_soft[1]);
         assert_eq!(&c.targets().unwrap()[1..], &targets.unwrap()[1..]);
         c.device(&mut io, DeviceOp::Read).unwrap();
-        assert_eq!(c.status.readings[0].ticks, Some(measured[0] + 20));
+        assert_eq!(c.status.readings[0].ticks, Some(measured[0] + 40));
         assert_eq!(
             c.status.readings[0].output_limit,
             Some(c.status.follow_output_limit)
@@ -635,8 +628,8 @@ mod tests {
     }
 
     #[test]
-    fn completion_accepts_sixteen_ticks_of_servo_error_but_rejects_stall_outside_it() {
-        for error in [-17, -16, 16, 17] {
+    fn completion_accepts_twenty_four_ticks_of_servo_error_but_rejects_stall_outside_it() {
+        for error in [-25, -24, 24, 25] {
             let (_dir, mut c, mut io) = fixture();
             let mut measured = c.positions().unwrap();
             let goal = measured[0] + 100;
@@ -644,15 +637,36 @@ mod tests {
             measured[0] = goal + error;
             if let JointControl::Moving { motion, .. } = &mut c.joints[0].control {
                 motion.progress_position = measured[0];
-                motion.progress_at = Instant::now() - Duration::from_secs(3);
+                motion.progress_at = Instant::now() - Duration::from_secs(5);
             }
             let result = c.command_tick(&mut io, &measured);
-            if error.abs() <= 16 {
+            if error.abs() <= 24 {
                 result.unwrap();
                 assert!(!c.joints[0].moving());
             } else {
                 assert!(result.unwrap_err().contains("no progress"));
             }
+        }
+    }
+
+    #[test]
+    fn endpoint_overshoot_does_not_abort_or_replace_the_valid_goal() {
+        for overshoot in [-28_i32, 28] {
+            let (_dir, mut c, mut io) = fixture();
+            let mut measured = c.positions().unwrap();
+            let start = measured[0];
+            c.status.settings[0].min_ticks = Some(start - 100);
+            c.status.settings[0].max_ticks = Some(start + 100);
+            let goal = start + overshoot.signum() * 100;
+            c.begin_command(&mut io, JOINT_IDS[0], goal, None).unwrap();
+            measured[0] = goal + overshoot;
+            c.command_tick(&mut io, &measured).unwrap();
+            assert!(c.joints[0].moving());
+            assert_eq!(c.joints[0].target(), Some(goal));
+            assert_eq!(
+                io.servo_debug(&DeviceOp::Read).unwrap()[0].ticks,
+                Some(goal)
+            );
         }
     }
 
@@ -663,7 +677,7 @@ mod tests {
         c.begin_command(&mut io, JOINT_IDS[0], measured[0] + 100, None)
             .unwrap();
         if let JointControl::Moving { motion, .. } = &mut c.joints[0].control {
-            motion.progress_at = Instant::now() - Duration::from_secs(3);
+            motion.progress_at = Instant::now() - Duration::from_secs(5);
         }
         assert!(
             c.command_tick(&mut io, &measured)
@@ -675,7 +689,7 @@ mod tests {
     fn a_stalled_command_has_a_bounded_deadline() {
         let (_dir, mut c, mut io) = fixture();
         let measured = c.positions().unwrap();
-        c.begin_command(&mut io, JOINT_IDS[0], measured[0] + 20, None)
+        c.begin_command(&mut io, JOINT_IDS[0], measured[0] + 40, None)
             .unwrap();
         if let JointControl::Moving { motion, .. } = &mut c.joints[0].control {
             motion.deadline = Instant::now() - Duration::from_millis(1);

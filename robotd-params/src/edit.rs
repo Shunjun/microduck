@@ -867,13 +867,27 @@ pub fn set_board(path: &Path, board: crate::board::Board) -> Result<(), String> 
 /// Every slot is written in one document and one save, so a whole-robot reset cannot leave four
 /// keys cleared and three not.
 pub fn set_slots(path: &Path, slots: &[crate::Slot], to: Option<&Path>) -> Result<bool, String> {
+    set_slot_bindings(
+        path,
+        &slots
+            .iter()
+            .map(|slot| (*slot, to.map(Path::to_path_buf)))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// Save distinct slot bindings in one validated, atomic config edit.
+pub fn set_slot_bindings(
+    path: &Path,
+    bindings: &[(crate::Slot, Option<PathBuf>)],
+) -> Result<bool, String> {
     let mut model = Model::load(path)?;
     let before = model.rendered();
-    let value = match to {
-        Some(path) => path.display().to_string(),
-        None => "unset".to_owned(),
-    };
-    for slot in slots {
+    for (slot, to) in bindings {
+        let value = match to {
+            Some(path) => path.display().to_string(),
+            None => "unset".to_owned(),
+        };
         let key = slot.config_key();
         let entry = REGISTRY
             .iter()

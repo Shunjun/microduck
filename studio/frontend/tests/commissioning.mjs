@@ -269,11 +269,13 @@ test('limit preview rejects disabled motion, stale or unhealthy readings and inv
     {state:{...state,joint_states:[{id:20,mode:'moving',target_ticks:2200}]}}, {fresh:false}, {state:{...state,readings:[]}},
     {state:{...state,readings:[{id:20,ticks:NaN,error:null}]}},
     {state:{...state,readings:[{id:20,ticks:2048,error:'timeout'}]}},
-    {ticks:-1}, {ticks:4096}, {ticks:NaN}, {ticks:2000.5}, {ticks:2400},
+    {ticks:-1}, {ticks:4096}, {ticks:NaN}, {ticks:2000.5},
     {endpoints:[2300,1800]}, {endpoints:[1800,1900]}, {endpoints:[-1,4095]}, {endpoints:[0,4096]},
     {state:{...state,readings:[{id:20,ticks:2048,error:null,torque:false}]}},
-    {state:{...state,readings:[{id:20,ticks:1700,error:null,torque:true}]}}, {validEndpoints:false},
+    {validEndpoints:false},
   ]) assert.throws(() => limitMoveRequest({...request,...patch}))
+  assert.equal(limitMoveRequest({...request,ticks:2400}).ticks,2400)
+  assert.equal(limitMoveRequest({...request,state:{...state,readings:[{id:20,ticks:1700,error:null,torque:true}]}}).ticks,2000)
   assert.equal(limitMoveRequest({...request,ticks:0,endpoints:[0,4095]}).ticks,0)
   assert.equal(limitMoveRequest({...request,ticks:4095,endpoints:[0,4095]}).ticks,4095)
 })
@@ -307,4 +309,41 @@ test('batch P apply sends gain only and never changes or cancels individual mode
   await applyDebugGain(async (op,fields)=>calls.push([op,fields]), '23')
   assert.deepEqual(calls,[['gain',{id:null,p:23}]])
   for (const value of ['', '-1', '255', '1.2']) await assert.rejects(applyDebugGain(async ()=>{},value))
+})
+
+
+test('installation labels compare encoder mapping with the RL standard assembly', async () => {
+  const { installationDirection, encoderDirection, standardEncoderDirection, beginDirectionCalibration, confirmDirectionCalibration } = await import('../src/lib/commissioning.ts')
+  const measured = confirmDirectionCalibration(beginDirectionCalibration(32, 700, 7), 32, 300)
+  assert.equal(measured, -1)
+  assert.equal(installationDirection(measured, 'feetech1910', 32), 1)
+  assert.equal(encoderDirection(1, 'feetech1910', 32), -1)
+  assert.equal(encoderDirection(-1, 'feetech1910', 32), 1)
+  assert.equal(installationDirection(1, 'feetech1910', 32), -1)
+  assert.equal(installationDirection(null, 'feetech1910', 32), null)
+  assert.equal(standardEncoderDirection('xl330', 32), 1)
+  assert.equal(standardEncoderDirection('feetech1910', 31), -1)
+  for (const driver of ['xl330', 'feetech1910']) {
+    for (const id of [20,21,22,23,24,30,31,32,33,34,10,11,12,13,14]) {
+      for (const mapping of [1, -1])
+        assert.equal(encoderDirection(installationDirection(mapping, driver, id), driver, id), mapping)
+    }
+  }
+})
+
+
+test('all standard HD1910 calibration samples display normal installation', async () => {
+  const { installationDirection, encoderDirection, standardEncoderDirection, directionDemoSign, beginDirectionCalibration, confirmDirectionCalibration } = await import('../src/lib/commissioning.ts')
+  const ids = [20,21,22,23,24,30,31,32,33,34,10,11,12,13,14]
+  for (const [index,id] of ids.entries()) {
+    const baseline = id === 34 ? 1 : -1
+    assert.equal(standardEncoderDirection('feetech1910', id), baseline)
+    assert.equal(standardEncoderDirection('xl330', id), 1)
+    const measured = confirmDirectionCalibration(beginDirectionCalibration(id, 2000, index), id,
+      2000 + directionDemoSign(index) * baseline * 24)
+    assert.equal(measured, baseline)
+    assert.equal(installationDirection(measured, 'feetech1910', id), 1)
+    assert.equal(installationDirection(-measured, 'feetech1910', id), -1)
+    assert.equal(encoderDirection(1, 'feetech1910', id), baseline)
+  }
 })

@@ -25,8 +25,7 @@ export function JointAngleMove({ session, index }: JointAngleMoveProps) {
   const degrees = Number(value)
   const ticks = calibrated ? Math.round(joint.zero_ticks! + degrees * joint.direction! * 4096 / 360) : NaN
   const valid = value.trim() !== '' && Number.isFinite(degrees) && Number.isInteger(ticks)
-    && ticks >= 0 && ticks <= 4095 && joint.min_ticks != null && joint.max_ticks != null
-    && ticks >= joint.min_ticks && ticks <= joint.max_ticks
+    && ticks >= 0 && ticks <= 4095
   const problem = jointMotionProblem(state, fresh, joint.id)
   const disabled = busy || !calibrated || !!problem
   return <form onSubmit={event => {

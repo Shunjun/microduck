@@ -33,7 +33,7 @@ pub fn exchange<B: RegisterBus>(
         let mut good = Vec::new();
         let mut failed = Vec::new();
         for id in targets {
-            match identify_model(bus, id) {
+            match identify_shutdown_model(bus, id) {
                 Ok(()) => good.push(id),
                 Err(e) => failed.push(format!("{id}: {e}")),
             }
@@ -41,7 +41,7 @@ pub fn exchange<B: RegisterBus>(
         if !good.is_empty() {
             bus.sync_write(&good, 40, &vec![vec![0]; good.len()])?;
             for &id in &good {
-                match bus.read(id, 40, 1) {
+                match bus.read_shutdown_register(id, 40, 1) {
                     Ok(v) if v == [0] => {}
                     Ok(_) => failed.push(format!("{id}: torque remains on")),
                     Err(e) => failed.push(format!("{id}: {e}")),
@@ -55,6 +55,23 @@ pub fn exchange<B: RegisterBus>(
             )));
         }
         return Ok(vec![]);
+    }
+    // Restoring the drive ceiling is passive only after torque-off readback.
+    // Keep normal enable/motion paths strict about the hardware fault status.
+    if let DeviceOp::OutputLimit { id, limit } = op {
+        if *limit > 1000 {
+            return Err(error("output limit must be 0..1000"));
+        }
+        ids(settings, Some(*id))?;
+        if bus.read_shutdown_register(*id, 40, 1)? == [0] {
+            identify_shutdown_model(bus, *id)?;
+            let bytes = limit.to_le_bytes();
+            bus.sync_write(&[*id], 48, &[bytes.to_vec()])?;
+            if bus.read_shutdown_register(*id, 48, 2)? != bytes {
+                return Err(error(format!("servo {id}: output limit readback mismatch")));
+            }
+            return Ok(vec![]);
+        }
     }
     let mut write: Option<(Vec<u8>, u8, Vec<Vec<u8>>)> = None;
     match op {
@@ -175,8 +192,8 @@ fn ids(settings: &[JointSetting; NUM_JOINTS], id: Option<u8>) -> Result<Vec<u8>>
         _ => Err(error("unknown joint")),
     }
 }
-fn identify_model<B: RegisterBus>(bus: &mut B, id: u8) -> Result<()> {
-    if bus.read(id, 3, 2)? != [10, 31] {
+fn identify_shutdown_model<B: RegisterBus>(bus: &mut B, id: u8) -> Result<()> {
+    if bus.read_shutdown_register(id, 3, 2)? != [10, 31] {
         return Err(error(format!("servo {id}: not HD1910")));
     }
     Ok(())
@@ -406,12 +423,90 @@ mod tests {
                 &mut s,
                 &DeviceOp::Position {
                     id: crate::JOINT_IDS[0],
-                    ticks: 3500
+                    ticks: 4096
                 }
             )
             .is_err()
         );
         assert!(b.writes.is_empty());
+    }
+
+    #[test]
+    fn overcurrent_does_not_block_verified_unload_or_passive_limit_restore() {
+        struct FaultBus {
+            torque: u8,
+            cap: u16,
+            writes: Vec<u8>,
+        }
+        impl RegisterBus for FaultBus {
+            fn read(&mut self, _: u8, _: u8, _: u8) -> Result<Vec<u8>> {
+                Err(error("device 24: status 0x08"))
+            }
+            fn read_shutdown_register(
+                &mut self,
+                _: u8,
+                address: u8,
+                length: u8,
+            ) -> Result<Vec<u8>> {
+                Ok(match (address, length) {
+                    (3, 2) => vec![10, 31],
+                    (40, 1) => vec![self.torque],
+                    (48, 2) => self.cap.to_le_bytes().to_vec(),
+                    _ => panic!("unexpected shutdown read"),
+                })
+            }
+            fn sync_read(&mut self, _: &[u8], _: u8, _: u8) -> Result<Vec<Vec<u8>>> {
+                unreachable!()
+            }
+            fn sync_write(&mut self, _: &[u8], address: u8, data: &[Vec<u8>]) -> Result<()> {
+                self.writes.push(address);
+                match address {
+                    40 => self.torque = data[0][0],
+                    48 => self.cap = u16::from_le_bytes(data[0].clone().try_into().unwrap()),
+                    _ => panic!("unexpected write"),
+                }
+                Ok(())
+            }
+        }
+        let mut bus = FaultBus {
+            torque: 1,
+            cap: 400,
+            writes: vec![],
+        };
+        let mut settings = crate::servo_debug::settings();
+        exchange(
+            &mut bus,
+            &mut settings,
+            &DeviceOp::Torque {
+                id: Some(24),
+                on: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(bus.torque, 0);
+        exchange(
+            &mut bus,
+            &mut settings,
+            &DeviceOp::OutputLimit {
+                id: 24,
+                limit: 1000,
+            },
+        )
+        .unwrap();
+        assert_eq!(bus.cap, 1000);
+        assert_eq!(bus.writes, vec![40, 48]);
+        assert!(
+            exchange(
+                &mut bus,
+                &mut settings,
+                &DeviceOp::Torque {
+                    id: Some(24),
+                    on: true
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(bus.torque, 0);
     }
 
     #[test]

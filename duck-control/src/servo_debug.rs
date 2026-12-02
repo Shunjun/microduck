@@ -44,17 +44,9 @@ impl JointSetting {
                 "position outside signed register range -32767..32767",
             ));
         }
-        match (self.min_ticks, self.max_ticks) {
-            (Some(lo), Some(hi)) if (lo..=hi).contains(&ticks) => Ok(()),
-            (Some(lo), Some(hi)) => Err(error(format!(
-                "servo {}: position {ticks} outside mechanical limits {lo}..{hi}",
-                self.id
-            ))),
-            _ => Err(error(format!(
-                "servo {}: configure both mechanical limits before moving",
-                self.id
-            ))),
-        }
+        // Mechanical angle limits are enforced by the servo registers. Validate
+        // only the command representation here, not a second host-owned interval.
+        Ok(())
     }
     pub fn radians(&self, ticks: i32) -> Option<f64> {
         Some(
@@ -217,7 +209,10 @@ mod tests {
         let mut limited = setting;
         limited.min_ticks = Some(-100);
         limited.max_ticks = Some(100);
-        assert!(limited.checked_target(-101).is_err());
+        limited.checked_target(-101).unwrap();
+        limited.min_ticks = None;
+        limited.max_ticks = None;
+        limited.checked_target(200).unwrap();
         assert_eq!(serde_json::to_value(setting).unwrap()["zero_ticks"], -68);
     }
 
@@ -385,18 +380,17 @@ mod commissioning_position_tests {
             assert_eq!(device.readings[0].offset_ticks, Some(123));
             assert_eq!(device.readings[0].torque, Some(false));
         }
-        assert!(
-            device
-                .execute(&DeviceOp::Position { id, ticks: 3500 })
-                .is_err()
-        );
+        device
+            .execute(&DeviceOp::Position { id, ticks: 3500 })
+            .unwrap();
+        assert_eq!(device.readings[0].ticks, Some(3500));
         for ticks in [-1, 4096, i32::MIN, i32::MAX] {
             assert!(
                 device
                     .execute(&DeviceOp::CommissioningPosition { id, ticks })
                     .is_err()
             );
-            assert_eq!(device.readings[0].ticks, Some(4095));
+            assert_eq!(device.readings[0].ticks, Some(3500));
         }
     }
 }
