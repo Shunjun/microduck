@@ -20,19 +20,23 @@ export function ReferenceCapture({ session, driver = 'feetech1910', started = tr
   const { state, busy, run, fresh } = session
   const { act, confirm } = useFeedback()
   const xl330 = driver === 'xl330'
+  const zeroPose = Array.from({ length: 15 }, () => 0)
+  //Compatible: existing checkpoints retain their original standing-pose reference.
+  const standingCheckpoint = !!state?.reference_ticks && state.reference.some(angle => Math.abs(angle) > 1e-6)
   return <div className="grid gap-4 lg:grid-cols-[1.15fr_1fr]">
-    <div className="flex min-h-96"><PoseView angles={state?.reference} label="标准姿态 · 请照此摆放实物" /></div>
-    <Panel title={xl330 ? 'XL330 使用预设零位' : '设置标准零点'} description={xl330 ? '无需在此校准零位，可直接点击下一步。方向和限位仍可在下一步修改。' : '扶稳鸭子，按模型摆正并保持静止至少一秒。方向和限位将在下一步设置。'}>
+    <div className="flex min-h-96"><PoseView angles={zeroPose} label="模型全关节 0° · 请照此摆放实物" /></div>
+    <Panel title={xl330 ? 'XL330 使用预设零位' : '设置模型零位'} description={xl330 ? '无需在此校准零位，可直接点击下一步。方向和限位仍可在下一步修改。' : '扶稳鸭子，按左侧全关节 0° 的模型摆放，保持静止至少一秒。这不是 RL 标准站姿。'}>
       <FieldGroup>
-        <p className="text-sm text-muted-foreground">{xl330 ? '沿用原版的固定零位及膝盖偏移，本步骤不修改舵机偏移。' : '进入本轮标定后使用临时中位摆姿，确认方向后建立模型零位；完成时将偏移与限位持久写入舵机，主控仅记录方向与初始化状态。'}</p>
+        <p className="text-sm text-muted-foreground">{xl330 ? '沿用原版的固定零位及膝盖偏移，本步骤不修改舵机偏移。' : '当前姿态对应各关节的模型 0°；脖子与头部的 +20°、腿部预设角度留给标准站姿。完成标定后可用顶部“回到标准站姿”前往站姿。'}</p>
         {!xl330 && !started && <Button disabled={!state || busy} onClick={start}>开始标定</Button>}
         {(xl330 || started) && <>
         <Button disabled={xl330 || !state?.active || busy || !fresh || state.readings.filter(r => r.ticks != null && !r.error).length !== 15}
           onClick={async () => {
-            if (await confirm('暂存当前标准零点？', '请确认实物与模型姿态一致且已经静止。重新采集会清除本次方向和限位标定。此步骤会保存至设备检查点，完成标定时统一写入舵机。'))
-              await act(() => run('reference_capture'), '标准零点进度已保存，可以逐关节确认方向与限位')
+            if (await confirm('将当前全 0° 姿态设为模型零位？', '请确认实物与左侧全关节 0° 模型一致且已经静止。重新采集会清除本次方向和限位标定。此步骤会保存至设备检查点，完成标定时统一写入舵机。'))
+              await act(() => run('zero_reference_capture'), '模型零位进度已保存，可以逐关节确认方向与限位')
           }}>暂存当前姿态为零点</Button>
-        {!xl330 && state?.reference_ticks && <Badge variant="secondary">15 个标准位置已保存至设备检查点</Badge>}
+        {!xl330 && state?.reference_ticks && <Badge variant="secondary">{standingCheckpoint ? '旧版标准站姿进度已保留' : '15 个零位参照位置已保存至设备检查点'}</Badge>}
+        {standingCheckpoint && <p className="text-sm text-primary">已有进度仍按原标准站姿计算；如要改用模型全 0°，请按图重新摆放并采集，原方向与限位进度将清除。</p>}
         <small className="text-muted-foreground">尚未确认方向与限位时，只允许跟随手动摆姿，不开放目标位置和归位运动。</small>
         </>}
         {!xl330 && !started && <small className="text-muted-foreground">扶稳鸭子后点击开始：准备临时中位并启用柔顺跟随。进入页面不会改变关节输出。</small>}
@@ -89,7 +93,15 @@ export function JointGuide({ session, driver = 'feetech1910' }: StepProps) {
     let frame = 0
     const start = performance.now()
     function animate(now: number) {
-      // Demonstrate only in the browser. Pause near the extreme before returning.
+      // During sampling, show only the signed movement the user must reproduce.
+      // Returning animation would contradict the fixed signed direction sample.
+      if (sampling) {
+        const progress = Math.min((now - start) / 1000, 1)
+        setFraction(stage === 'direction' ? progress * directionDemoSign(index) : 0)
+        if (progress < 1) frame = requestAnimationFrame(animate)
+        return
+      }
+      // Idle preview only; no sample is being measured during its return leg.
       const wave = (1 - Math.cos(((now - start) % 3200) / 3200 * Math.PI * 2)) / 2
       setFraction(stage === 'direction' ? wave * directionDemoSign(index) : 0)
       frame = requestAnimationFrame(animate)
@@ -97,7 +109,7 @@ export function JointGuide({ session, driver = 'feetech1910' }: StepProps) {
     if (stage !== 'limits') frame = requestAnimationFrame(animate)
     else setFraction(0)
     return () => cancelAnimationFrame(frame)
-  }, [index, stage])
+  }, [index, stage, sampling])
   useEffect(() => {
     if (!sampling) return
     function cancelOtherAction(event: MouseEvent) {
@@ -113,7 +125,7 @@ export function JointGuide({ session, driver = 'feetech1910' }: StepProps) {
   useEffect(() => {
     if (!state?.active || !fresh || sampledReading?.ticks == null || sampledReading.error) setSampling(null)
   }, [state?.active, fresh, sampledReading?.ticks, sampledReading?.error])
-  if (!state || (!state.reference_ticks && driver !== 'xl330')) return <Panel title="请先暂存标准零点"><p>返回上一步，先采集完整的标准姿态。</p></Panel>
+  if (!state || (!state.reference_ticks && driver !== 'xl330')) return <Panel title="请先暂存模型零位"><p>返回上一步，先采集完整的零位姿态。</p></Panel>
   const joint = state.settings[index]
   const reading = state.readings.find(r => r.id === joint.id)
   const points = measurements[joint.id] ?? {}
@@ -139,7 +151,7 @@ export function JointGuide({ session, driver = 'feetech1910' }: StepProps) {
       <PoseView angles={demoPose(state.reference, index, fraction)} selectedJoint={index} focusSelected
         rotationDirection={stage === 'direction' ? directionDemoSign(index) : 0}
         label={`${labels[index]} · ${stage === 'direction' ? '方向校准演示' : '标准姿态参照'}`} />
-      <small className="text-center text-xs text-muted-foreground">模型偏转 {fraction >= 0 ? '+' : ''}{(fraction * demoDegrees(index)).toFixed(1)}°{stage !== 'limits' && ' · 箭头为本步旋转方向'} · 仅网页演示，不驱动实物</small>
+      <small className="text-center text-xs text-muted-foreground">模型偏转 {fraction >= 0 ? '+' : ''}{(fraction * demoDegrees(index)).toFixed(1)}°{stage !== 'limits' && (sampling ? ' · 校准演示单向旋转后保持' : ' · 点击校准后跟随单向演示')} · 仅网页演示，不驱动实物</small>
     </div>
     <Panel title="逐关节确认" description="按嘴部、头颈、左腿依次标定。右腿方向与限位由左腿镜像生成，无需重复操作；需要时可单独选择修正。">
       <FieldGroup>
@@ -218,7 +230,7 @@ export function JointGuide({ session, driver = 'feetech1910' }: StepProps) {
             }}>记录当前限位</Button>
             <Button size="sm" variant="ghost" disabled={disabled} onClick={() => { update({ limits: presetAngles(index) }); setStage('limits') }}>重置限位</Button>
           </div>
-          {!validEndpoints && <Problem>负向限位必须小于正向限位，范围应包含标准姿态。</Problem>}
+          {!validEndpoints && <Problem>负向限位必须小于正向限位，范围应包含采集的标定姿态。</Problem>}
         </FieldSet>
           <Button disabled={disabled || sign == null || !validEndpoints} onClick={async () => {
             if (sign == null || !endpoints) return

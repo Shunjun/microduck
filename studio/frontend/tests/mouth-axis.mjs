@@ -71,7 +71,7 @@ test('confirmed mouth coordinates supply animation, arrow axis and focus without
   assert.deepEqual(APPROVED_MOUTH_AXIS.position_mm,[3.1,0,-18])
   const hinge=approved.bodies.find(b=>b.joint===9)
   close(hinge.p,[.0031,0,-.018])
-  assert.ok(hinge.axis[1]>.999999)
+  assert.ok(hinge.axis[1]<-.999999)
   assert.equal(source.bodies.some(b=>b.joint===9),false)
   assert.ok(jointCamera(approved,APPROVED_MOUTH_AXIS.reference_pose_rad,null,9,.8,.3))
   const meta=JSON.parse(await readFile(new URL('../public/duck.parts.json',import.meta.url),'utf8'))

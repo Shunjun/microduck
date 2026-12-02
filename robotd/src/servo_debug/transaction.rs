@@ -195,6 +195,7 @@ pub(super) fn commit<T: duck_control::RobotIo>(
     for key in [
         "commissioning_pending",
         "commissioning_reference_ticks",
+        "commissioning_reference_angles",
         "commissioning_midpoint_prepared",
     ] {
         doc.as_object_mut()
