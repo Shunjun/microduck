@@ -1,14 +1,5 @@
 import type { DebugState, Hardware } from './model'
 
-export function debugModeRequest(mode: DebugState['mode'], draft: string, currentP: number) {
-  // An unfinished gain input must never prevent unloading.
-  if (mode === 'off') return { mode, p: currentP }
-  const p = Number(draft)
-  if (!draft.trim() || !Number.isInteger(p) || p < 0 || p > 254)
-    throw Error('P 请输入 0～254 的整数')
-  return { mode, p }
-}
-
 interface SerialVerification {
   save: () => Promise<void>
   hardware: () => Promise<Hardware>
@@ -113,7 +104,7 @@ interface DebugSwitchActions {
   run: (op: string, fields?: Record<string, unknown>) => Promise<unknown>
   started?: () => void
 }
-export async function setDebugEnabled(enabled: boolean, _commissioning: boolean, _p: number, { run, started }: DebugSwitchActions) {
+export async function setDebugEnabled(enabled: boolean, { run, started }: DebugSwitchActions) {
   await run(enabled ? 'enter' : 'exit')
   if (enabled) started?.()
 }
@@ -140,7 +131,7 @@ export async function startZeroCalibration(run: CalibrationRun, state: DebugStat
   await startReferenceStep({
     enter: state?.active ? undefined : () => run('enter'),
     prepare: () => run('reference_prepare'),
-    follow: () => run('mode', { mode: 'follow', p: state?.p ?? 20 }),
+    follow: () => run('mode', { mode: 'follow' }),
     advance: () => {},
   })
 }
@@ -186,8 +177,4 @@ export function uniformJointMode(states: DebugState['joint_states'] | undefined)
   if (!states?.length) return ''
   const mode = states[0].mode
   return mode !== 'moving' && states.every(joint => joint.mode === mode) ? mode : ''
-}
-export async function applyDebugGain(run: DebugSwitchActions['run'], draft: string) {
-  const { p } = debugModeRequest('hold', draft, 0)
-  return run('gain', { id: null, p })
 }

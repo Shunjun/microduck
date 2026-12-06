@@ -459,11 +459,11 @@ fn gain_write_preserves_the_servo_lock_setting() {
     let ids = [3, 8];
     let mut mock = MockBus::identified(&ids);
     mock.push(
-        Request::Write(ids.to_vec(), 21, vec![vec![32]; 2]),
+        Request::Write(ids.to_vec(), 50, vec![vec![32]; 2]),
         Ok(vec![]),
     );
     mock.push(
-        Request::SyncRead(ids.to_vec(), 21, 1),
+        Request::SyncRead(ids.to_vec(), 50, 1),
         Ok(vec![vec![32]; 2]),
     );
     let mut bus = FeetechBus::new(mock, ids.to_vec(), [1., 0., 0., 0.]).unwrap();
@@ -476,8 +476,8 @@ fn gain_write_preserves_the_servo_lock_setting() {
 fn mismatched_gain_readback_and_write_failure_are_reported() {
     let ids = [3];
     let mut mock = MockBus::identified(&ids);
-    mock.push(Request::Write(ids.to_vec(), 21, vec![vec![32]]), Ok(vec![]));
-    mock.push(Request::SyncRead(ids.to_vec(), 21, 1), Ok(vec![vec![31]]));
+    mock.push(Request::Write(ids.to_vec(), 50, vec![vec![32]]), Ok(vec![]));
+    mock.push(Request::SyncRead(ids.to_vec(), 50, 1), Ok(vec![vec![31]]));
     let mut bus = FeetechBus::new(mock, ids.to_vec(), [1., 0., 0., 0.]).unwrap();
     assert!(
         bus.set_position_gain(32)
@@ -487,7 +487,7 @@ fn mismatched_gain_readback_and_write_failure_are_reported() {
     );
     let mut mock = MockBus::identified(&ids);
     mock.push(
-        Request::Write(ids.to_vec(), 21, vec![vec![32]]),
+        Request::Write(ids.to_vec(), 50, vec![vec![32]]),
         Err(fail("timeout")),
     );
     let mut bus = FeetechBus::new(mock, ids.to_vec(), [1., 0., 0., 0.]).unwrap();
@@ -505,11 +505,11 @@ fn robotio_gain_writes_direct_p_and_rejects_overflow_without_io() {
     let ids = JOINT_IDS_FOR_TEST;
     let mut mock = MockBus::identified(&ids);
     mock.push(
-        Request::Write(ids.to_vec(), 21, vec![vec![180]; NUM_JOINTS]),
+        Request::Write(ids.to_vec(), 50, vec![vec![180]; NUM_JOINTS]),
         Ok(vec![]),
     );
     mock.push(
-        Request::SyncRead(ids.to_vec(), 21, 1),
+        Request::SyncRead(ids.to_vec(), 50, 1),
         Ok(vec![vec![180]; NUM_JOINTS]),
     );
     let config = Config {

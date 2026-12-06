@@ -120,8 +120,8 @@ pub fn exchange<B: RegisterBus>(
             }
             write = Some((
                 ids(settings, *id)?,
-                21,
-                vec![vec![*p]; if id.is_some() { 1 } else { NUM_JOINTS }],
+                50,
+                vec![vec![*p as u8]; if id.is_some() { 1 } else { NUM_JOINTS }],
             ));
         }
         _ => {}
@@ -162,7 +162,7 @@ pub fn exchange<B: RegisterBus>(
                         load_raw = s.load_raw, moving = s.moving, hardware_status = s.status,
                         "Servo position and active goal feedback");
                 }
-                let p = bus.read(j.id, 21, 1)?[0];
+                let p = u16::from(bus.read(j.id, 50, 1)?[0]);
                 Ok(JointReading {
                     id: j.id,
                     offset_ticks: Some(super::offset::read_offset(bus, j.id)?),
@@ -382,7 +382,7 @@ mod tests {
                     b
                 }
                 40 => vec![0],
-                21 => vec![20],
+                50 => vec![20],
                 _ => vec![0; len as usize],
             })
         }

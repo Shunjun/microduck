@@ -9011,7 +9011,7 @@ mod servo_debug_cli_tests {
                 vec!["enter", "--yes"],
                 vec!["exit", "--yes"],
                 vec!["scan"],
-                vec!["mode", "follow", "--p", "20", "--yes"],
+                vec!["mode", "follow", "--yes"],
                 vec!["mode", "off", "--yes"],
                 vec!["prepare", "--yes"],
                 vec!["finish", "--yes"],

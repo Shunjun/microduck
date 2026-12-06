@@ -249,15 +249,8 @@ mod tests {
         assert_eq!(c.positions().unwrap()[0], 4080);
         assert!(!c.status.reference_prepared);
         assert!(
-            c.execute(
-                &path,
-                &mut io,
-                Request::Mode {
-                    mode: Mode::Follow,
-                    p: 6
-                }
-            )
-            .is_err()
+            c.execute(&path, &mut io, Request::Mode { mode: Mode::Follow })
+                .is_err()
         );
         assert!(
             io.servo_debug(&DeviceOp::Read)

@@ -63,7 +63,7 @@ pub struct JointReading {
     pub ticks: Option<i32>,
     pub offset_ticks: Option<i32>,
     pub torque: Option<bool>,
-    pub p: Option<u8>,
+    pub p: Option<u16>,
     /// Motor drive ceiling, 0..1000; not a calibrated physical torque.
     pub output_limit: Option<u16>,
     pub voltage: Option<f64>,
@@ -150,7 +150,7 @@ pub enum DeviceOp {
     },
     Gain {
         id: Option<u8>,
-        p: u8,
+        p: u16,
     },
     OutputLimit {
         id: u8,
@@ -336,8 +336,8 @@ impl SimDevice {
                 }
             }
             DeviceOp::Gain { id, p } => {
-                if *p > 254 {
-                    return Err(error("P must be 0..254"));
+                if *p > 16383 {
+                    return Err(error("P must be 0..16383"));
                 }
                 for r in &mut self.readings {
                     if id.is_none() || *id == Some(r.id) {

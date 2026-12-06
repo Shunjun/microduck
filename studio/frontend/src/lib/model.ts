@@ -41,6 +41,7 @@ export interface JointState {
   id: number
   mode: 'off' | 'hold' | 'follow' | 'moving'
   target_ticks: number | null
+  output_ceiling: number | null
 }
 
 export interface DebugState {

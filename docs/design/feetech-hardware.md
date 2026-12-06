@@ -125,15 +125,13 @@ robotd 正常入口使用 `FeetechIo::from_registers(bus, Config)`：配置由�
 
 `RobotIo::slow_sensors` 返回最近一次成功快读中的电压和温度，调用前必须有一次成功读数。
 `RobotIo::set_gain(kp)` 直接把 P 写入 HD1910，范围为 0..254，不做 XL330 数值换算。
-随仓库提供的 `deploy/robotd.toml` 设置 `[policy] gain=180`、`standing_gain_ratio=0.8`，
-以及 `[safety] gain_limp=40`：正常运行 P=180，站立 P=144，摔倒 P=40。
-这些是运行端配置，需随程序部署；未提供配置时，共享参数库仍使用原版默认值（200、50）。
-标定 JSON 不再接受 `gain_scale` 字段，已有文件应删除该字段。
-每次调参向地址 21 批量写 P，再读回验证；P 调参不解锁 EEPROM。仅明确完成标定的事务会对地址 55 解锁/锁回，以持久写入偏移和角度限位。正常运行不写这些标定字段。
-保留原 D/I。依据为[飞特 STS 内存表地址 55 的定义](https://ftservo.github.io/ftservo-wiki/reference/parameter/memory-sts/)。
-官网核对：HD-1910-C001 [产品页](https://www.feetechrc.com/510257)仅列 PID 控制，未公布出厂 P。
-官方 [STS 内存表](https://ftservo.github.io/ftservo-wiki/reference/parameter/memory-sts/)中位置 P 为地址 21、1 字节、0..254、比例系数 1/4，默认值为“—”。
-这些资料不能推出该型号的出厂 P，亦不能给出它与 XL330 P 的等效比例；默认 P=180 来自用户指定，不是声称它是出厂值或与 XL330 等效。
+随仓库提供的配置与内建飞特默认值均为 `[policy] gain=6`、`[safety] gain_limp=2`。
+两个全局值保存在主控配置里。飞特正常控制使用正常 P，摔倒卸力使用卸力 P；
+不再按站立、动作或恢复姿态另算 P。XL330 省略 P 时仍采用原来的 200、50 默认值。
+标定 JSON 不接受 `gain_scale`，也不保存调试专用或逐舵机 P。
+运行时写入和回读 SRAM Kp（地址 50），保留 D/I；地址 21 是上电预设，启动时赋给地址 50。
+模式切换不改 EEPROM 或地址 55 的锁。依据为[官方 HLS 内存表](https://ftservo.github.io/ftservo-wiki/reference/parameter/memory-hls/)。
+默认 6、2 是本项目配置，不是厂家出厂值，也不表示与 XL330 数值等效。
 实际固件上的即时响应、模式 0/4 的增益单位仍需台架验证，读回成功不等于动力学已校准。
 
 `reboot` 尚未实现，明确报不支持，不误发其他协议的命令。真实动作验证前仍需完成：

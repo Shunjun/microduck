@@ -398,7 +398,7 @@ impl Controller {
                 continue;
             }
             if limit == 0 {
-                self.set_joint_mode(io, id, Mode::Off, None)?;
+                self.set_joint_mode(io, id, Mode::Off)?;
             } else {
                 let cap = self.follow_cap(i, limit)?;
                 self.device(io, DeviceOp::OutputLimit { id, limit: cap })?;
@@ -668,15 +668,8 @@ mod tests {
         let (_dir, h, mut c, mut io) = prepare();
         c.execute(&h.path, &mut io, Request::ReferencePrepare)
             .unwrap();
-        c.execute(
-            &h.path,
-            &mut io,
-            Request::Mode {
-                mode: Mode::Follow,
-                p: 6,
-            },
-        )
-        .unwrap();
+        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Follow })
+            .unwrap();
         let pose = c.positions().unwrap();
         for n in 0..10 {
             c.samples
@@ -801,30 +794,16 @@ mod tests {
         let (_dir, h, mut c, mut io) = prepare();
         c.execute(&h.path, &mut io, Request::ReferencePrepare)
             .unwrap();
-        c.execute(
-            &h.path,
-            &mut io,
-            Request::Mode {
-                mode: Mode::Follow,
-                p: 6,
-            },
-        )
-        .unwrap();
+        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Follow })
+            .unwrap();
         c.execute(&h.path, &mut io, Request::FollowLimit { limit: 0 })
             .unwrap();
         c.device(&mut io, DeviceOp::Read).unwrap();
         assert_eq!(c.status.mode, Mode::Off);
         assert!(c.status.readings.iter().all(|r| r.torque == Some(false)));
         assert!(
-            c.execute(
-                &h.path,
-                &mut io,
-                Request::Mode {
-                    mode: Mode::Follow,
-                    p: 6
-                }
-            )
-            .is_err()
+            c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Follow })
+                .is_err()
         );
     }
     #[test]
@@ -832,15 +811,8 @@ mod tests {
         let (_dir, h, mut c, mut io) = prepare();
         c.execute(&h.path, &mut io, Request::ReferencePrepare)
             .unwrap();
-        c.execute(
-            &h.path,
-            &mut io,
-            Request::Mode {
-                mode: Mode::Follow,
-                p: 6,
-            },
-        )
-        .unwrap();
+        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Follow })
+            .unwrap();
         c.execute(&h.path, &mut io, Request::FollowLimit { limit: 150 })
             .unwrap();
         c.device(&mut io, DeviceOp::Read).unwrap();

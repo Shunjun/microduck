@@ -392,15 +392,8 @@ mod tests {
         c.execute(&path, &mut io, Request::Enter).unwrap();
         c.execute(&path, &mut io, Request::ReferencePrepare)
             .unwrap();
-        c.execute(
-            &path,
-            &mut io,
-            Request::Mode {
-                mode: Mode::Follow,
-                p: 6,
-            },
-        )
-        .unwrap();
+        c.execute(&path, &mut io, Request::Mode { mode: Mode::Follow })
+            .unwrap();
         c.device(&mut io, DeviceOp::Read).unwrap();
         let reference = c.positions().unwrap();
         let now = Instant::now();

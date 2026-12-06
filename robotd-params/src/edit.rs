@@ -923,6 +923,7 @@ const EVER_SHIPPED: &[(&str, &str)] = &[
     ("update_gate.min_achieved_hz", "45.0"),
     ("update_gate.max_consecutive_errors", "10"),
     ("safety.gain_limp", "50"),
+    ("safety.gain_limp", "2"),
     //Compatible: this fork shipped 40/180 as its preset, not Feetech factory values.
     ("safety.gain_limp", "40"),
     ("safety.fall_gravity_z", "-0.5"),
@@ -933,6 +934,7 @@ const EVER_SHIPPED: &[(&str, &str)] = &[
     ("policy.enabled", "true"),
     ("policy.mode", "\"walk\""),
     ("policy.gain", "200"),
+    ("policy.gain", "6"),
     ("policy.gain", "180"),
     ("policy.action_scale", "0.7"),
     ("policy.standing_action_scale", "1.0"),
@@ -1588,7 +1590,7 @@ mod tests {
                 .find(|r| r.entry.key == "policy.gain")
                 .unwrap()
         };
-        assert_eq!(gain(&m).default, "200", "the built-in, not the old edit");
+        assert_eq!(gain(&m).default, "6", "the built-in, not the old edit");
         assert!(gain(&m).differs());
         m.edit(entry("policy.gain"), "150").expect("valid");
         m.edit(entry("policy.gain"), "179").expect("valid");
@@ -1718,23 +1720,10 @@ mod tests {
         assert_eq!(super::pad_bindings(&path).unwrap().x, "polite-bow");
     }
 
-    /// The fork tunes the two motor gains. Any further departure from the library
-    /// defaults needs to be deliberate and visible to the editor.
+    /// Fresh Feetech installations and the template share the same gain defaults.
     #[test]
-    fn the_shipped_example_tunes_only_the_feetech_gains() {
-        let differences: std::collections::BTreeMap<_, _> = model(SHIPPED)
-            .rows()
-            .into_iter()
-            .filter(|row| row.differs())
-            .map(|row| (row.entry.key, (row.default, row.set.unwrap())))
-            .collect();
-        assert_eq!(
-            differences,
-            std::collections::BTreeMap::from([
-                ("policy.gain", ("200".to_owned(), "180".to_owned())),
-                ("safety.gain_limp", ("50".to_owned(), "40".to_owned())),
-            ])
-        );
+    fn the_shipped_example_uses_the_feetech_gain_defaults() {
+        assert!(model(SHIPPED).rows().into_iter().all(|row| !row.differs()));
     }
 
     /// An unset bitrate shows what it will actually stream at, and follows the quality as it

@@ -20,9 +20,10 @@ import type { Joint, DebugState } from '@/lib/model'
 import { labels, jointDisplayOrder } from '@/lib/motion'
 import { PoseView } from './PoseView'
 import { JointModeControl } from './JointModeControl'
+import { JointOutputLimit } from './JointOutputLimit'
 import { JointAngleMove } from './JointAngleMove'
 import { canEditZero, jointLimits, POSITION_MIN_TICKS, POSITION_MAX_TICKS } from '@/lib/calibration'
-import { installationDirection, encoderDirection, referenceOffsetDegrees, debugModeRequest, setDebugEnabled, jointMotionProblem, uniformJointMode, applyDebugGain } from '@/lib/commissioning'
+import { installationDirection, encoderDirection, referenceOffsetDegrees, setDebugEnabled, jointMotionProblem, uniformJointMode } from '@/lib/commissioning'
 
 interface SessionProps {
   session: DebugSession
@@ -61,7 +62,7 @@ export function DebugToolbar({ session, commissioning = false, started, driver =
             ? '请先扶稳鸭子。进入调试会暂停正常运动并卸力，恢复已保存进度。'
             : state?.calibration_temporary ? '将卸力并退出调试，已保存的标定进度会保留。' : '关节将卸力并退出调试会话，运动需要另行启用。'))) return
           setChanging(true)
-          try { await act(() => setDebugEnabled(enabled, commissioning, state?.p ?? 20, { run, started }), enabled ? '调试模式已开启' : '调试模式已关闭') }
+          try { await act(() => setDebugEnabled(enabled, { run, started }), enabled ? '调试模式已开启' : '调试模式已关闭') }
           finally { setChanging(false) }
         }} />
     </Field>
@@ -85,13 +86,10 @@ export function DebugToolbar({ session, commissioning = false, started, driver =
 interface ModesProps extends SessionProps { needsReference?: boolean }
 function Modes({ session, needsReference = false }: ModesProps) {
   const { state, busy, run } = session
-  const [draft, setDraft] = useState<string | null>(null)
-  const value = draft ?? String(state?.p ?? 20)
-  const valid = value.trim() !== '' && Number.isInteger(Number(value)) && Number(value) >= 0 && Number(value) <= 254
   const { act } = useFeedback()
   const batchMode = uniformJointMode(state?.joint_states)
   async function change(mode: DebugState['mode']) {
-    if (await act(() => run('mode', debugModeRequest(mode, value, state?.p ?? 20)))) setDraft(null)
+    await act(() => run('mode', { mode }))
   }
   return <div className="flex flex-wrap items-center gap-3">
     <span className="text-sm text-muted-foreground">批量保持方式</span>
@@ -102,18 +100,7 @@ function Modes({ session, needsReference = false }: ModesProps) {
         disabled={mode !== 'off' && ((needsReference && !state?.reference_prepared) || (mode === 'hold' && !state?.settings.every(jointLimits)))}>{label}</ToggleGroupItem>)}
     </ToggleGroup>
     {state && !batchMode && <Badge variant="secondary">独立控制</Badge>}
-    <form onSubmit={event => {
-      event.preventDefault()
-      if (state?.active && !busy && valid) void act(async () => { await applyDebugGain(run, value); setDraft(null) })
-    }}>
-      <Field orientation="horizontal" className="w-auto">
-        <FieldLabel htmlFor="hold-gain">P</FieldLabel>
-        <Input id="hold-gain" aria-label="调试 P" type="number" density="compact" className="w-20"
-          min={0} max={254} step={1} required value={value} disabled={!state?.active || busy}
-          onChange={event => setDraft(event.target.value)} />
-        <Button type="submit" size="sm" variant="outline" disabled={!state?.active || busy || !valid}>应用</Button>
-      </Field>
-    </form>
+
   </div>
 }
 
@@ -213,7 +200,7 @@ export function JointTable({ session, driver, selected, onSelect, edit = true, a
                   {!state.reference_ticks && <small className="block text-xs text-muted-foreground">{angle}</small>}
                 </TableCell>
                 <TableCell>{r?.p ?? '—'}</TableCell>
-                <TableCell>{r?.output_limit == null ? '—' : (r.output_limit / 10).toFixed(1) + '%'}</TableCell>
+                <TableCell><JointOutputLimit session={session} id={j.id} label={labels[i]} /></TableCell>
                 <TableCell>
                   {r?.voltage == null ? '—' : r.voltage.toFixed(1) + ' V'} /{' '}
                   {r?.temperature == null ? '—' : r.temperature + '°'}
@@ -359,7 +346,6 @@ export function JointEditor({ session, index, onIndex }: JointEditorProps) {
   const j = state!.settings[index]
   const reading = state!.readings.find((v) => v.id === j.id)
   const [ticks, setTicks] = useState(String(reading?.ticks ?? j.zero_ticks ?? ''))
-  const [p, setP] = useState(String(reading?.p ?? ''))
   const { act } = useFeedback()
   const disabled = busy || !state!.active
   const motionProblem = jointMotionProblem(state!, fresh, j.id)
@@ -403,28 +389,7 @@ export function JointEditor({ session, index, onIndex }: JointEditorProps) {
           移动到目标
         </Button>
         {motionProblem && <small className="text-xs text-muted-foreground">{motionProblem}</small>}
-        <TextField
-          label="关节 P"
-          type="number"
-          min={0}
-          max={254}
-          value={p}
-          onChange={(e) => setP(e.target.value)}
-        />
         <div className="flex flex-wrap gap-2">
-          <Button
-            variant="outline"
-            disabled={
-              disabled ||
-              p === '' ||
-              !Number.isInteger(Number(p)) ||
-              Number(p) < 0 ||
-              Number(p) > 254
-            }
-            onClick={() => act(() => run('gain', { id: j.id, p: Number(p) }))}
-          >
-            设置关节 P
-          </Button>
           <Button
             variant="outline"
             disabled={disabled}
