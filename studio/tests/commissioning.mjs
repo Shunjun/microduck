@@ -115,7 +115,8 @@ try {
   // Staging must not unload or change the live coordinate system; explicit preview has its own goal.
   await pause(2200);
   await debug('reference_capture');
-  await debug('mode', {mode:'follow',p:6});
+  await assert.rejects(debug('mode', {mode:'follow',p:6}), /unknown field|invalid/i);
+  await debug('mode', {mode:'follow'});
   const supported = await debug('scan');
   const reference21 = supported.reference_ticks[1];
   const staged = await debug('joint_calibration', {id:21,direction:1,min_ticks:reference21-200,max_ticks:reference21+200,mirror:true});
@@ -126,9 +127,13 @@ try {
   assert.deepEqual(afterStage.readings.map(r=>r.ticks),supported.readings.map(r=>r.ticks));
   const reference20=supported.reference_ticks[0];
   await debug('joint_calibration',{id:20,direction:1,min_ticks:reference20-200,max_ticks:reference20+200,mirror:false});
-  await debug('gain',{id:20,p:33});
+  await assert.rejects(debug('gain',{id:20,p:33}), /unknown variant|invalid/i);
   const held20=await debug('joint_mode',{id:20,mode:'hold'});
-  assert.equal(held20.readings.find(r=>r.id===20).p,33,'individual mode preserves a just-updated gain');
+  assert.equal(held20.readings.find(r=>r.id===20).p,8,'holding uses the configured global normal gain');
+  assert.equal(held20.readings.find(r=>r.id===21).p,4,'following uses the configured global limp gain');
+  const capped20=await debug('output_limit',{id:20,limit:350});
+  assert.equal(capped20.joint_states.find(j=>j.id===20).output_ceiling,350);
+  assert.equal(capped20.readings.find(r=>r.id===20).output_limit,350);
   await debug('move_to_limit',{id:21,ticks:reference21+120,min_ticks:reference21-200,max_ticks:reference21+200});
   const concurrent=await debug('move_to_limit',{id:20,ticks:reference20+96,min_ticks:reference20-200,max_ticks:reference20+200});
   assert.equal(concurrent.joint_states.find(j=>j.id===20).mode,'moving');
@@ -145,7 +150,7 @@ try {
   assert.equal(afterMove.joint_states.find(j=>j.id===20).mode,'hold');
   assert.equal(afterMove.joint_states.find(j=>j.id===21).mode,'follow');
   assert.equal(afterMove.mode,'follow');
-  await debug('mode',{mode:'off',p:6});
+  await debug('mode',{mode:'off'});
   repeated = await debug('reference_prepare');
   // Restore this simulator joint to its standard-pose coordinate for the capture fixture.
   await debug('simulate_position', { id: 13, ticks: scan.readings.find(r => r.id === 13).ticks });
