@@ -36,7 +36,8 @@ export function HardwareForm({ info, refresh, wizard = false, servoVerified = fa
   const maxP = driver === 'feetech1910' ? 254 : 16383
   const dirty =
     driver !== info.configured_driver ||
-    (!info.port_override && port.trim() !== info.configured_port)
+    (!info.port_override && port.trim() !== info.configured_port) ||
+    Number(normal) !== info.normal_p || Number(limp) !== info.limp_p
   useEffect(() => {
     onPending?.(busy || dirty)
   }, [onPending, busy, dirty])
@@ -44,16 +45,14 @@ export function HardwareForm({ info, refresh, wizard = false, servoVerified = fa
     if (!form.current?.reportValidity()) throw Error('请检查舵机配置的输入值。')
     const fields: Record<string, unknown> = { servo_driver: driver }
     if (!info.port_override && port.trim() !== info.configured_port) fields.port = port.trim()
-    if (!wizard) {
-      fields.normal_p = Number(normal)
-      fields.limp_p = Number(limp)
-    }
+    fields.normal_p = Number(normal)
+    fields.limp_p = Number(limp)
     return async () => { await robot.request('robot.setHardware', fields) }
   }
   useImperativeHandle(ref, () => ({
     prepareSave,
     refresh,
-    isDirty: () => dirty || (!wizard && (Number(normal) !== info.normal_p || Number(limp) !== info.limp_p)),
+    isDirty: () => dirty,
   }))
   async function save() {
     setBusy(true)
@@ -81,7 +80,12 @@ export function HardwareForm({ info, refresh, wizard = false, servoVerified = fa
             <Choice
               label="舵机驱动"
               value={driver}
-              onChange={setDriver}
+              onChange={(value) => {
+                setDriver(value)
+                const saved = value === info.configured_driver
+                setNormal(String(saved ? info.normal_p : value === 'feetech1910' ? 6 : 200))
+                setLimp(String(saved ? info.limp_p : value === 'feetech1910' ? 2 : 50))
+              }}
               options={[
                 ['feetech1910', '飞特 HD1910 / STS'],
                 ['xl330', 'Dynamixel XL330'],
@@ -103,11 +107,11 @@ export function HardwareForm({ info, refresh, wizard = false, servoVerified = fa
               启动参数 --port 已锁定串口，当前使用 {info.effective_port}。
             </p>
           ) : null}
-          {!wizard && (
+          {(
             <div className="grid gap-4 sm:grid-cols-2">
               <TextField
-                label="正常 P（policy.gain）"
-                hint={'已保存 P · ' + info.normal_p}
+                label="正常 P"
+                hint="所有舵机共用，初始化、调试保持与正式运行使用此值。飞特默认 6。"
                 value={normal}
                 onChange={(e) => setNormal(e.target.value)}
                 type="number"
@@ -117,12 +121,8 @@ export function HardwareForm({ info, refresh, wizard = false, servoVerified = fa
                 required
               />
               <TextField
-                label="卸力时低增益 P（safety.gain_limp）"
-                hint={
-                  '已保存 P · ' +
-                  info.limp_p +
-                  '。用于摔倒等低增益状态。完全关闭扭矩请使用「全部卸力」。'
-                }
+                label="卸力 P"
+                hint="柔顺跟随及摔倒时使用的全局低增益。飞特默认 2；完全卸力仍关闭扭矩。"
                 value={limp}
                 onChange={(e) => setLimp(e.target.value)}
                 type="number"

@@ -2894,6 +2894,7 @@ async fn run_io_session<T: RobotIo>(
     if state.servo_debug.bootstrap.load(Ordering::Acquire) {
         let mut safety = Safety::new(io, SafetyConfig::default());
         let mut controller = servo_debug::Controller::new(&state.servo_debug);
+        controller.configure_gains(params.policy.gain, params.safety.gain_limp);
         state.hardware.publish("waiting", None); // A tty is open. A scan establishes whether servos answer.
         state.servo_debug.connected();
         let mut ticker = tokio::time::interval(period);
@@ -3200,6 +3201,7 @@ async fn run_io_session<T: RobotIo>(
     // republishes the last fresh sample, so it must republish that sample's read time too.
     let mut sensors_read_ns = 0u64;
     let mut debug_controller = servo_debug::Controller::new(&state.servo_debug);
+    debug_controller.configure_gains(params.policy.gain, params.safety.gain_limp);
     while !state.shutdown.load(Ordering::Relaxed) {
         ticker.tick().await;
         let tick_start = Instant::now();
@@ -4844,6 +4846,17 @@ async fn run_io_session<T: RobotIo>(
                 "homing".into(),
             ),
             _ => (hold, policy_cfg.gain, false, "held".into()),
+        };
+        // HD1910 has exactly the two globally configured P values. Legacy standing,
+        // skill and recovery gain ratios must not introduce additional P settings.
+        let gain = if params.bus.driver == params::ServoDriver::Feetech1910 {
+            if matches!(limp_fall, LimpFall::Limp { .. }) {
+                params.safety.gain_limp
+            } else {
+                policy_cfg.gain
+            }
+        } else {
+            gain
         };
         state.moving.store(moving, Ordering::Relaxed);
 

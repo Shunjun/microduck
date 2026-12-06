@@ -718,7 +718,9 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// previews. Update robotd, Studio and debug clients together.
 /// API 89 adds explicit all-zero-pose commissioning capture. Upgrade Studio together.
 /// API 90 adds zero-only debug return, independent of direction and software limits.
-pub const API_VERSION: u32 = 91;
+/// API 92 unifies debug gains with hardware settings and adds per-joint output ceilings.
+/// Upgrade robotd, Studio and robotctl together; debug requests no longer accept a P override.
+pub const API_VERSION: u32 = 92;
 
 /// The observation width every policy this robot family runs is built against.
 ///

@@ -3,7 +3,7 @@ use super::*;
 
 const PUSH_TICKS: i32 = 16;
 const PUSH_LOAD_PERCENT: f64 = 8.;
-const SOFT_LIMIT: u16 = 40;
+pub(super) const SOFT_LIMIT: u16 = 40;
 const QUIET_TIME: Duration = Duration::from_millis(500);
 const MAX_SAMPLE_GAP: Duration = Duration::from_millis(200);
 const JITTER_TICKS: i32 = 2;
@@ -273,15 +273,8 @@ mod tests {
         // Follow-only fixture starts with already prepared, valid simulator coordinates.
         // Explicit preparation and its motion gate are covered by commissioning tests.
         c.status.reference_prepared = true;
-        c.execute(
-            &h.path,
-            &mut io,
-            Request::Mode {
-                mode: Mode::Follow,
-                p: 6,
-            },
-        )
-        .unwrap();
+        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Follow })
+            .unwrap();
         c.device(&mut io, DeviceOp::Read).unwrap();
         log.borrow_mut().clear();
         (d, h, c, io, log)
@@ -375,15 +368,8 @@ mod tests {
         )
         .unwrap();
         c.device(&mut io, DeviceOp::Read).unwrap();
-        c.execute(
-            &h.path,
-            &mut io,
-            Request::Mode {
-                mode: Mode::Hold,
-                p: 6,
-            },
-        )
-        .unwrap();
+        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Hold })
+            .unwrap();
         c.status.reference_ticks = Some(reference);
         c.execute(
             &h.path,
@@ -498,13 +484,7 @@ mod tests {
         assert!(reply.try_recv().unwrap().is_err());
         assert_eq!(c.status.mode, Mode::Follow);
         assert!(log.borrow().is_empty());
-        let mut reply = queue(
-            &h,
-            Request::Mode {
-                mode: Mode::Off,
-                p: 6,
-            },
-        );
+        let mut reply = queue(&h, Request::Mode { mode: Mode::Off });
         c.tick(&h, &mut io, true);
         assert!(reply.try_recv().unwrap().is_ok());
         assert_eq!(c.status.mode, Mode::Off);
@@ -738,15 +718,8 @@ mod tests {
                 | DeviceOp::FollowPosition { id: 20, .. }
                 | DeviceOp::Torque { on: true, .. }
         )));
-        c.execute(
-            &h.path,
-            &mut io,
-            Request::Mode {
-                mode: Mode::Off,
-                p: 6,
-            },
-        )
-        .unwrap();
+        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Off })
+            .unwrap();
         assert!(
             c.joints
                 .iter()
@@ -814,11 +787,17 @@ mod tests {
             };
             c.execute(&h.path, &mut io, command).unwrap();
             c.command_tick(&mut io, &pose).unwrap();
+            let motion_log: Vec<_> = log
+                .borrow()
+                .iter()
+                .filter(|op| !matches!(op, DeviceOp::Gain { .. }))
+                .cloned()
+                .collect();
             assert!(
-                matches!(log.borrow()[0], DeviceOp::Position { id: 20, ticks } if ticks == pose[0])
+                matches!(motion_log[0], DeviceOp::Position { id: 20, ticks } if ticks == pose[0])
             );
             assert!(matches!(
-                log.borrow()[1],
+                motion_log[1],
                 DeviceOp::OutputLimit {
                     id: 20,
                     limit: FOLLOW_OUTPUT_LIMIT

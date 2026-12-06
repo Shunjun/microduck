@@ -35,12 +35,12 @@ API 85 起，两类舵机共用初始化状态、调试请求和持久事务。A
 sudo robotctl debug status --json
 sudo robotctl debug enter --yes
 sudo robotctl debug scan --json
-sudo robotctl debug mode follow --p 20 --yes
+sudo robotctl debug mode follow --yes
 sudo robotctl debug mode off --yes
 sudo robotctl debug exit --yes
 ```
 
-`off` 只卸力，调试会话仍在；`exit` 才真正退出并恢复原硬件参数，保留已保存的检查点，解除更新预检的调试会话阻止。修改命令必须显式传 `--yes`，CLI 不弹交互提示。`mode` 未传 P 时读取 robotd 当前调试 P，不另设默认。`prepare` 开始新一轮临时中位、`capture` 采集标准姿态、`finish` 完成并落盘。高级操作通过 JSON 对象转发，例如 `sudo robotctl debug request '{"op":"position","id":31,"ticks":2100}' --yes`；参数和可执行状态始终由 robotd 校验。
+`off` 只卸力，调试会话仍在；`exit` 才真正退出并恢复原硬件参数，保留已保存的检查点，解除更新预检的调试会话阻止。修改命令必须显式传 `--yes`，CLI 不弹交互提示。`mode` 使用主控配置中的全局正常/卸力 P，不接受单独 P 参数。`prepare` 开始新一轮临时中位、`capture` 采集标准姿态、`finish` 完成并落盘。高级操作通过 JSON 对象转发，例如 `sudo robotctl debug request '{"op":"position","id":31,"ticks":2100}' --yes`；参数和可执行状态始终由 robotd 校验。
 
 网页顶部“调试模式”开关读写真实会话开关，关闭时下方调试/标定功能禁用；关闭临时标定恢复原硬件参数并保留检查点。API 84 的 `calibration_temporary` 标记会话内草稿，页面刷新据此及参考姿态、关节完成标记、IMU 状态恢复步骤，只读恢复不会调用进入或重新居中。已有串口配置在后台只读 Probe，成功后可直接下一步；下一步再读一次确认连接，未修改配置时不调用保存。
 
@@ -58,7 +58,7 @@ API 86 同步上游的坐姿动作与合唱协议。Studio 注册模型时会传
 2. **标准零点**：明确开始新一轮 `reference_prepare` 时先卸力，读取当前坐标及偏移，
    临时居中全部飞特关节并重置本轮证据。多圈处理与事务校验见 [飞特硬件](feetech-hardware.md)。
    准备完成须验证全部当前位置接近 2048，失败不能启用跟随。中间结果写入独立检查点，不标记初始化完成。
-   打开零位页只显示“开始校准”；明确点击后才准备中位并进入低输出柔顺跟随；顶部提供真实调试模式开关及卸力/固定保持/柔顺跟随和 P 输入。
+   打开零位页只显示“开始校准”；明确点击后才准备中位并进入低输出柔顺跟随；顶部提供真实调试模式开关及卸力/固定保持/柔顺跟随切换；P 在硬件配置页统一设置。
    **保存标准零点与开始新标定不同**：`reference_capture` 采集稳定姿态后只暂存元数据，
    保留当前模式、目标、扭矩及输出上限，不重新应用偏移，不短暂卸力再恢复。
    姿态不稳或草稿保存失败只返回错误，不撤掉原支撑；真实总线/编码器故障仍由原保护流程处理。
@@ -312,3 +312,22 @@ XL330 保留既有 +1 界面基准，本次没有推定或修改其现有安装�
 [飞特 HLS 内存表](https://ftservo.github.io/ftservo-wiki/reference/parameter/memory-hls/)。
 这些是协议单位，不是标称最高转速、额定电流或标定测量。已有明确配置保留，缺少时使用驱动固定默认值；
 正常反馈电流按 BIT15 符号幅值解码后换算，不能把方向位当作电流大小。XL330 仍使用其自身固定单位。
+
+
+## Global P and runtime output ceilings
+
+The hardware settings form, including the initialization guide, owns the two global
+values `policy.gain` and `safety.gain_limp`. Feetech defaults are 6 and 2; explicit saved
+values are retained. Debug has no separate gain or per-joint gain editor: hold and explicit
+moves use the normal value, follow uses the limp value. Normal HD1910 control also uses
+these two values rather than deriving additional gains for standing, skills or recovery.
+Completely unloading switches torque off. XL330 keeps its existing normal-control gain
+ratios and its driver-specific gain range.
+
+Each joint's output ceiling is separately editable as 0–100%. This is a runtime register,
+not measured shaft torque and not a P value. Follow may temporarily lower it, but cannot
+raise it above the chosen ceiling. Leaving follow or debug restores the chosen ceiling;
+a servo power cycle restores its EEPROM preset. No output-limit EEPROM changes are made.
+The status reports both the chosen `output_ceiling` and the currently applied readback.
+Debug mode requests no longer accept a P argument; `robotctl debug mode` uses the same
+configuration as Studio. This wire change requires IPC API 92 components to ship together.

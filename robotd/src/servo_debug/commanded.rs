@@ -51,7 +51,7 @@ impl Controller {
 
     fn begin_bounded_command<T: duck_control::RobotIo>(
         &mut self,
-        _io: &mut duck_control::safety::Safety<T>,
+        io: &mut duck_control::safety::Safety<T>,
         id: u8,
         ticks: i32,
         bounds: MotionBounds,
@@ -113,6 +113,13 @@ impl Controller {
             progress_at: Instant::now(),
             progress_position: measured[index],
         };
+        self.device(
+            io,
+            DeviceOp::Gain {
+                id: Some(id),
+                p: self.normal_p,
+            },
+        )?;
         self.joints[index].control = JointControl::Moving { motion, resume };
         self.sync_joint_status();
         tracing::info!(target:"servo_debug_diagnostic",id,from_ticks=measured[index],target_ticks=ticks,min,max,
@@ -178,6 +185,12 @@ impl Controller {
                     ResumeMode::Follow => JointControl::Follow(follow::Follow::new(current)),
                     ResumeMode::Hold => JointControl::Hold { target: current },
                 };
+                let p = if matches!(resume, ResumeMode::Follow) {
+                    self.limp_p
+                } else {
+                    self.normal_p
+                };
+                self.device(io, DeviceOp::Gain { id: Some(id), p })?;
                 tracing::info!(target:"servo_debug_diagnostic",id,target_ticks=motion.target,measured_ticks=current,
                     "Explicit joint move completed; restored joint mode");
             } else {
@@ -421,15 +434,8 @@ mod tests {
         c.device(&mut io, DeviceOp::Read).unwrap();
         assert_eq!(c.positions().unwrap()[0], initial[0] + 40);
         assert_eq!(&c.targets().unwrap()[1..], &follow_target.unwrap()[1..]);
-        c.execute(
-            &h.path,
-            &mut io,
-            Request::Mode {
-                mode: Mode::Off,
-                p: 20,
-            },
-        )
-        .unwrap();
+        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Off })
+            .unwrap();
         assert!(!c.any_moving());
         assert!(!c.status.moving);
         let stopped = c.positions().unwrap();
@@ -575,7 +581,6 @@ mod tests {
             Request::JointMode {
                 id: JOINT_IDS[0],
                 mode: Mode::Off,
-                p: None,
             },
         )
         .unwrap();

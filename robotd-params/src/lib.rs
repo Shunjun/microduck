@@ -3134,7 +3134,7 @@ impl Default for PolicyParams {
             standing_action_scale: 1.0,
             // The prototype's `--standing-kp-ratio`.
             standing_gain_ratio: 0.8,
-            gain: 200,
+            gain: 6,
             head_lowpass: None,
             legs_lowpass: None,
             ground_pick_period: None,
@@ -3157,7 +3157,7 @@ impl Default for SafetyParams {
             fall_gravity_z: -0.5,
             fall_debounce_ms: 200,
             deadman_ms: 500,
-            gain_limp: 50,
+            gain_limp: 2,
             battery_empty_shutdown: true,
             limp_fall: true,
             limp_fall_tilt_z: -0.90,
@@ -3657,7 +3657,7 @@ impl Params {
         // one pass, serde's own spans, no second guess — and that is the overwhelmingly common
         // case. The lenient path below only ever runs on a file that has already failed.
         match toml::from_str::<Params>(text) {
-            Ok(params) => Ok((params, Vec::new())),
+            Ok(params) => Ok((Self::driver_gain_defaults(params, text), Vec::new())),
             // Not an unknown-key problem: a syntax error, or a value of the wrong type. The
             // strict error is what gets reported, because it is the one carrying a line and a
             // column.
@@ -3671,9 +3671,27 @@ impl Params {
                 // Returning the strict error here would name the key this release just declared
                 // harmless as the reason the daemon will not start, and send whoever reads it to
                 // delete a section that was never the problem.
-                Ok((reparsed?, ignored))
+                Ok((Self::driver_gain_defaults(reparsed?, text), ignored))
             }
         }
+    }
+
+    //Compatible: preserve original XL330 defaults when its configuration omits gains.
+    fn driver_gain_defaults(mut params: Self, text: &str) -> Self {
+        if params.bus.driver == ServoDriver::Xl330 {
+            let document: toml::Value = toml::from_str(text).expect("already parsed config");
+            if document.get("policy").and_then(|v| v.get("gain")).is_none() {
+                params.policy.gain = 200;
+            }
+            if document
+                .get("safety")
+                .and_then(|v| v.get("gain_limp"))
+                .is_none()
+            {
+                params.safety.gain_limp = 50;
+            }
+        }
+        params
     }
 
     /// Reject values that would produce a loop that cannot work, at startup rather than as
@@ -5874,11 +5892,8 @@ mod tests {
         let from_file: Params = toml::from_str(shipped).expect("deploy/robotd.toml must parse");
         let built_in = Params::default();
         assert_eq!(from_file.bus.driver, ServoDriver::Feetech1910);
-        assert_eq!((built_in.policy.gain, built_in.safety.gain_limp), (200, 50));
-        assert_eq!(
-            (from_file.policy.gain, from_file.safety.gain_limp),
-            (180, 40)
-        );
+        assert_eq!((built_in.policy.gain, built_in.safety.gain_limp), (6, 2));
+        assert_eq!((from_file.policy.gain, from_file.safety.gain_limp), (6, 2));
 
         assert_eq!(from_file.bus.port, built_in.bus.port);
         assert_eq!(from_file.bus.fast_sync_read, built_in.bus.fast_sync_read);
@@ -5906,7 +5921,7 @@ mod tests {
             built_in.control.publish_velocity_and_load
         );
         let mut expected_policy = built_in.policy.resolved();
-        expected_policy.gain = 180;
+        expected_policy.gain = 6;
         assert_eq!(from_file.policy.resolved(), expected_policy);
         assert_eq!(from_file.safety.limp_fall, built_in.safety.limp_fall);
         assert_eq!(from_file.pickup, built_in.pickup);
@@ -5951,7 +5966,7 @@ mod tests {
         assert_eq!(p.action_scale, 0.9);
         assert_eq!(p.standing_action_scale, 1.0);
         assert_eq!(p.standing_gain_ratio, 0.8, "--standing-kp-ratio");
-        assert_eq!(p.gain, 200);
+        assert_eq!(p.gain, 6);
         assert_eq!(
             p.head_lowpass,
             Some(0.5),
@@ -6069,7 +6084,7 @@ mod tests {
             "the rebased roller line keeps the trained filters"
         );
         assert_eq!(p.legs_lowpass, Some(0.7));
-        assert_eq!(p.gain, 200);
+        assert_eq!(p.gain, 6);
     }
 
     /// `"none"` disables an optional slot outright — the prototype's `--sitstand-policy None`
@@ -6291,5 +6306,22 @@ mod servo_driver_tests {
             assert_eq!(p.bus.driver, driver);
         }
         assert!(toml::from_str::<Params>("[bus]\ndriver=\"pwm\"\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod global_servo_gain_tests {
+    use super::*;
+    #[test]
+    fn feetech_defaults_and_explicit_gains() {
+        let (p, _) = Params::parse("[bus]\ndriver = \"feetech1910\"\n").unwrap();
+        assert_eq!((p.policy.gain, p.safety.gain_limp), (6, 2));
+        let (p, _) = Params::parse("[policy]\ngain=9\n[safety]\ngain_limp=3\n").unwrap();
+        assert_eq!((p.policy.gain, p.safety.gain_limp), (9, 3));
+    }
+    #[test]
+    fn xl330_keeps_original_defaults() {
+        let (p, _) = Params::parse("[bus]\ndriver = \"xl330\"\n").unwrap();
+        assert_eq!((p.policy.gain, p.safety.gain_limp), (200, 50));
     }
 }

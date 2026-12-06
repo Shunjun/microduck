@@ -44,11 +44,9 @@ pub(super) enum DebugCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Select off/hold/follow. Omitted P preserves the daemon's current value.
+    /// Select off/hold/follow using the global hardware gain settings.
     Mode {
         mode: Mode,
-        #[arg(long, value_parser=clap::value_parser!(u8).range(0..=254))]
-        p: Option<u8>,
         #[arg(long)]
         yes: bool,
         #[arg(long)]
@@ -75,7 +73,7 @@ pub(super) enum DebugCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Send an advanced servo-debug JSON object (joint calibration, gain, IMU, etc.).
+    /// Send an advanced servo-debug JSON object (joint calibration, output limit, IMU, etc.).
     Request {
         #[arg(value_parser=parse_request)]
         params: Value,
@@ -102,11 +100,8 @@ impl DebugCommand {
             Self::Scan { json } => return Ok((json!({"op":"scan"}), json)),
             Self::Enter { yes, json } => (json!({"op":"enter"}), yes, json),
             Self::Exit { yes, json } => (json!({"op":"exit"}), yes, json),
-            Self::Mode { mode, p, yes, json } => {
-                let mut v = json!({"op":"mode", "mode":mode.name()});
-                if let Some(p) = p {
-                    v["p"] = json!(p);
-                }
+            Self::Mode { mode, yes, json } => {
+                let v = json!({"op":"mode", "mode":mode.name()});
                 (v, yes, json)
             }
             Self::Prepare { yes, json } => (json!({"op":"reference_prepare"}), yes, json),
@@ -125,22 +120,9 @@ fn ask(client: &mut Client, params: Value) -> Result<Value, Failure> {
 }
 pub(super) fn run(socket: &Path, command: DebugCommand) -> Result<(), Failure> {
     // Consent/JSON validation happens before opening any daemon connection.
-    let (mut params, json_output) = command.args()?;
+    let (params, json_output) = command.args()?;
     let mut client = Client::connect_to("robotd", socket)?;
     client.hello()?;
-    if params["op"] == "mode" && params.get("p").is_none() {
-        let status = ask(&mut client, json!({"op":"status"}))?;
-        params["p"] = status
-            .get("p")
-            .cloned()
-            .filter(|p| p.as_u64().is_some_and(|v| v <= 254))
-            .ok_or_else(|| {
-                Failure::new(
-                    exit::FAILED,
-                    "robotd returned no valid current debug P".into(),
-                )
-            })?;
-    }
     let result = ask(&mut client, params.clone())?;
     let active = result["active"].as_bool().ok_or_else(|| {
         Failure::new(
@@ -214,7 +196,6 @@ mod tests {
         assert_eq!(
             DebugCommand::Mode {
                 mode: Mode::Off,
-                p: None,
                 yes: true,
                 json: false
             }
@@ -226,14 +207,13 @@ mod tests {
         assert_eq!(
             DebugCommand::Mode {
                 mode: Mode::Follow,
-                p: Some(20),
                 yes: true,
                 json: false
             }
             .args()
             .unwrap()
-            .0["p"],
-            20
+            .0,
+            json!({"op":"mode","mode":"follow"})
         );
     }
     #[test]
@@ -247,7 +227,7 @@ mod tests {
         }
     }
     #[test]
-    fn mode_preserves_daemon_p_and_exit_sends_real_exit_request() {
+    fn mode_uses_global_config_and_exit_sends_real_exit_request() {
         use std::os::unix::net::UnixListener;
         for exit_session in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -260,7 +240,7 @@ mod tests {
                     .unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut requests = Vec::new();
-                for n in 0..if exit_session { 2 } else { 3 } {
+                for n in 0..2 {
                     let mut line = String::new();
                     reader.read_line(&mut line).unwrap();
                     let request: Value = serde_json::from_str(&line).unwrap();
@@ -287,7 +267,6 @@ mod tests {
             } else {
                 DebugCommand::Mode {
                     mode: Mode::Follow,
-                    p: None,
                     yes: true,
                     json: true,
                 }
@@ -301,7 +280,7 @@ mod tests {
                 if exit_session { "exit" } else { "mode" }
             );
             if !exit_session {
-                assert_eq!(last["params"]["p"], 37);
+                assert!(last["params"].get("p").is_none());
                 assert_eq!(last["params"]["mode"], "follow");
             }
         }

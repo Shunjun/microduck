@@ -68,6 +68,7 @@ pub struct JointState {
     pub id: u8,
     pub mode: JointMode,
     pub target_ticks: Option<i32>,
+    pub output_ceiling: Option<u16>,
 }
 
 impl JointControl {
@@ -109,13 +110,25 @@ impl JointControl {
                 Self::Moving { .. } => JointMode::Moving,
             },
             target_ticks: self.target(),
+            output_ceiling: None,
         }
     }
 }
 
 impl Controller {
     pub(super) fn sync_joint_status(&mut self) {
-        self.status.joint_states = std::array::from_fn(|i| self.joints[i].summary());
+        self.status.p = self.normal_p;
+        self.status.joint_states = std::array::from_fn(|i| {
+            let mut state = self.joints[i].summary();
+            state.output_ceiling = self.joints[i].original_output_limit.or_else(|| {
+                self.status
+                    .readings
+                    .iter()
+                    .find(|r| r.id == state.id)
+                    .and_then(|r| r.output_limit)
+            });
+            state
+        });
         self.status.moving = self.any_moving();
         self.status.follow_soft = self.joints.map(JointRuntime::soft);
     }
@@ -148,7 +161,6 @@ impl Controller {
         io: &mut duck_control::safety::Safety<T>,
         id: u8,
         mode: Mode,
-        p: Option<u8>,
     ) -> Result<(), String> {
         let index = JOINT_IDS
             .iter()
@@ -174,18 +186,7 @@ impl Controller {
         {
             return Err("click Start Calibration before enabling hold or follow".into());
         }
-        let p = p
-            .or_else(|| {
-                self.status
-                    .readings
-                    .iter()
-                    .find(|r| r.id == id)
-                    .and_then(|r| r.p)
-            })
-            .ok_or("selected joint P feedback unavailable")?;
-        if p == 255 {
-            return Err("P must be 0..254".into());
-        }
+        let p = self.mode_gain(mode);
         if mode == Mode::Follow && self.status.follow_output_limit == 0 {
             return Err("set follow output above zero before enabling follow".into());
         }
@@ -261,6 +262,38 @@ impl Controller {
             Err(reason) => Err(self.motion_failed(io, reason)),
         }
     }
+    /// Replace the user's runtime ceiling, including the value restored after follow.
+    pub(super) fn set_output_ceiling<T: duck_control::RobotIo>(
+        &mut self,
+        io: &mut duck_control::safety::Safety<T>,
+        id: u8,
+        limit: u16,
+    ) -> Result<(), String> {
+        if limit > 1000 {
+            return Err("output limit must be 0..1000".into());
+        }
+        let index = JOINT_IDS
+            .iter()
+            .position(|&v| v == id)
+            .ok_or("unknown joint")?;
+        let original = self.joints[index].original_output_limit;
+        let applied = if original.is_some() {
+            limit.min(if self.joints[index].soft() {
+                follow::SOFT_LIMIT
+            } else {
+                self.status.follow_output_limit
+            })
+        } else {
+            limit
+        };
+        self.device(io, DeviceOp::OutputLimit { id, limit: applied })?;
+        if original.is_some() {
+            self.joints[index].original_output_limit = Some(limit);
+        }
+        self.sync_joint_status();
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(super) fn targets(&self) -> Option<[f64; NUM_JOINTS]> {
         (!self.all_off()).then(|| self.joints.map(|j| f64::from(j.target().unwrap_or(0))))
@@ -301,33 +334,109 @@ mod tests {
     }
 
     #[test]
-    fn verified_global_and_selected_gain_survive_immediate_joint_mode_without_read() {
-        for id in [None, Some(JOINT_IDS[0])] {
-            let (dir, mut c, mut io) = cache_fixture();
-            let path = dir.path().join("profile.json");
-            let sampled = c.last_read;
-            c.execute(&path, &mut io, Request::Gain { id, p: 33 })
-                .unwrap();
-            assert_eq!(c.status.readings[0].p, Some(33));
-            if id.is_none() {
-                assert!(c.status.readings.iter().all(|r| r.p == Some(33)));
-            } else {
-                assert_eq!(c.status.readings[1].p, Some(180));
-            }
+    fn configured_gains_are_shared_by_batch_and_joint_modes() {
+        let (dir, mut c, mut io) = cache_fixture();
+        c.configure_gains(6, 2);
+        let path = dir.path().join("profile.json");
+        c.execute(&path, &mut io, Request::Mode { mode: Mode::Follow })
+            .unwrap();
+        assert!(
+            io.servo_debug(&DeviceOp::Read)
+                .unwrap()
+                .iter()
+                .all(|r| r.p == Some(2))
+        );
+        c.execute(
+            &path,
+            &mut io,
+            Request::JointMode {
+                id: JOINT_IDS[0],
+                mode: Mode::Hold,
+            },
+        )
+        .unwrap();
+        assert_eq!(io.servo_debug(&DeviceOp::Read).unwrap()[0].p, Some(6));
+    }
+
+    #[test]
+    fn xl330_global_gain_is_not_truncated_to_one_byte() {
+        let (dir, mut c, mut io) = cache_fixture();
+        c.configure_gains(800, 40);
+        c.execute(
+            &dir.path().join("profile.json"),
+            &mut io,
+            Request::Mode { mode: Mode::Hold },
+        )
+        .unwrap();
+        assert!(
+            io.servo_debug(&DeviceOp::Read)
+                .unwrap()
+                .iter()
+                .all(|r| r.p == Some(800))
+        );
+    }
+
+    #[test]
+    fn chosen_output_ceiling_survives_follow_and_unload() {
+        let (dir, mut c, mut io) = cache_fixture();
+        let path = dir.path().join("profile.json");
+        c.execute(
+            &path,
+            &mut io,
+            Request::JointMode {
+                id: JOINT_IDS[0],
+                mode: Mode::Follow,
+            },
+        )
+        .unwrap();
+        c.execute(
+            &path,
+            &mut io,
+            Request::OutputLimit {
+                id: JOINT_IDS[0],
+                limit: 150,
+            },
+        )
+        .unwrap();
+        assert_eq!(c.joints[0].original_output_limit, Some(150));
+        c.execute(
+            &path,
+            &mut io,
+            Request::JointMode {
+                id: JOINT_IDS[0],
+                mode: Mode::Off,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            io.servo_debug(&DeviceOp::Read).unwrap()[0].output_limit,
+            Some(150)
+        );
+        assert!(
             c.execute(
                 &path,
                 &mut io,
-                Request::JointMode {
+                Request::OutputLimit {
                     id: JOINT_IDS[0],
-                    mode: Mode::Follow,
-                    p: None,
-                },
+                    limit: 1001
+                }
             )
-            .unwrap();
-            assert_eq!(c.last_read, sampled);
-            let actual = io.servo_debug(&DeviceOp::Read).unwrap();
-            assert_eq!(actual[0].p, Some(33));
-        }
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn debug_requests_cannot_set_an_independent_gain() {
+        assert!(serde_json::from_value::<Request>(json!({"op":"gain","id":20,"p":33})).is_err());
+        assert!(
+            serde_json::from_value::<Request>(json!({"op":"mode","mode":"follow","p":33})).is_err()
+        );
+        assert!(
+            serde_json::from_value::<Request>(
+                json!({"op":"joint_mode","id":20,"mode":"hold","p":33})
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -338,19 +447,14 @@ mod tests {
             let follow = || Request::JointMode {
                 id: JOINT_IDS[0],
                 mode: Mode::Follow,
-                p: None,
             };
             let off = || {
                 if batch_off {
-                    Request::Mode {
-                        mode: Mode::Off,
-                        p: 20,
-                    }
+                    Request::Mode { mode: Mode::Off }
                 } else {
                     Request::JointMode {
                         id: JOINT_IDS[0],
                         mode: Mode::Off,
-                        p: None,
                     }
                 }
             };
@@ -389,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn each_joint_has_its_own_mode_goal_and_gain_while_batch_context_stays_off() {
+    fn each_joint_has_its_own_mode_and_goal_but_uses_global_gains() {
         let dir = tempfile::tempdir().unwrap();
         let h = Hub::new(dir.path().join("profile.json"), true, false);
         let mut c = Controller::new(&h);
@@ -410,7 +514,6 @@ mod tests {
             Request::JointMode {
                 id: JOINT_IDS[0],
                 mode: Mode::Follow,
-                p: None,
             },
         )
         .unwrap();
@@ -420,14 +523,13 @@ mod tests {
             Request::JointMode {
                 id: JOINT_IDS[1],
                 mode: Mode::Hold,
-                p: Some(17),
             },
         )
         .unwrap();
         c.device(&mut io, DeviceOp::Read).unwrap();
         assert_eq!(c.status.mode, Mode::Off);
-        assert_eq!(c.status.readings[0].p, Some(180));
-        assert_eq!(c.status.readings[1].p, Some(17));
+        assert_eq!(c.status.readings[0].p, Some(2));
+        assert_eq!(c.status.readings[1].p, Some(6));
         assert_eq!(c.status.joint_states[0].mode, JointMode::Follow);
         assert_eq!(c.status.joint_states[1].mode, JointMode::Hold);
         let initial = c.positions().unwrap();
@@ -451,27 +553,14 @@ mod tests {
         .unwrap();
         assert_eq!(c.status.joint_states[0].mode, JointMode::Moving);
         assert_eq!(c.status.joint_states[1].mode, JointMode::Moving);
-        c.execute(&h.path, &mut io, Request::Gain { id: None, p: 33 })
-            .unwrap();
-        assert_eq!(c.status.p, 33);
         assert!(c.joints[0].moving() && c.joints[1].moving());
-        c.execute(
-            &h.path,
-            &mut io,
-            Request::Gain {
-                id: Some(JOINT_IDS[1]),
-                p: 19,
-            },
-        )
-        .unwrap();
-        assert_eq!(c.status.p, 33);
+
         c.execute(
             &h.path,
             &mut io,
             Request::JointMode {
                 id: JOINT_IDS[0],
                 mode: Mode::Off,
-                p: None,
             },
         )
         .unwrap();

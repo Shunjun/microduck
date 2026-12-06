@@ -64,6 +64,10 @@ pub enum Request {
     FollowLimit {
         limit: u16,
     },
+    OutputLimit {
+        id: u8,
+        limit: u16,
+    },
     JointCalibration {
         id: u8,
         direction: Option<i8>,
@@ -76,12 +80,10 @@ pub enum Request {
     },
     Mode {
         mode: Mode,
-        p: u8,
     },
     JointMode {
         id: u8,
         mode: Mode,
-        p: Option<u8>,
     },
     Position {
         id: u8,
@@ -96,10 +98,6 @@ pub enum Request {
     Torque {
         id: Option<u8>,
         on: bool,
-    },
-    Gain {
-        id: Option<u8>,
-        p: u8,
     },
     Settings {
         joints: [JointSetting; NUM_JOINTS],
@@ -137,7 +135,7 @@ pub struct Status {
     pub active: bool,
     pub simulated: bool,
     pub mode: Mode,
-    pub p: u8,
+    pub p: u16,
     pub follow_output_limit: u16,
     pub follow_soft: [bool; NUM_JOINTS],
     pub joint_states: [JointState; NUM_JOINTS],
@@ -227,7 +225,7 @@ impl Status {
             active: false,
             simulated,
             mode: Mode::Off,
-            p: 20,
+            p: 6,
             follow_output_limit: FOLLOW_OUTPUT_LIMIT,
             follow_soft: [false; NUM_JOINTS],
             joint_states: std::array::from_fn(|i| JointControl::Off.summary(JOINT_IDS[i])),
@@ -372,6 +370,8 @@ fn reference_target(setting: JointSetting, angle: f64) -> Result<f64, String> {
     joint.target_ticks(angle).map_err(|e| e.to_string())
 }
 pub struct Controller {
+    normal_p: u16,
+    limp_p: u16,
     may_hold: bool,
     status: Status,
     started: Instant,
@@ -386,6 +386,8 @@ pub struct Controller {
 impl Controller {
     pub fn new(hub: &Hub) -> Self {
         Self {
+            normal_p: 6,
+            limp_p: 2,
             may_hold: false,
             status: Status::from_profile(
                 &hub.path,
@@ -400,6 +402,18 @@ impl Controller {
             encoder_fault: encoder_fault::Guard::default(),
             draft: None,
             saved_settings: None,
+        }
+    }
+    pub fn configure_gains(&mut self, normal: u16, limp: u16) {
+        self.normal_p = normal;
+        self.limp_p = limp;
+        self.status.p = normal;
+    }
+    fn mode_gain(&self, mode: Mode) -> u16 {
+        if mode == Mode::Follow {
+            self.limp_p
+        } else {
+            self.normal_p
         }
     }
     pub fn may_hold(&self) -> bool {
@@ -671,6 +685,7 @@ impl Controller {
                     | Request::ImuSave
                     | Request::JointCalibration { .. }
                     | Request::JointMode { .. }
+                    | Request::OutputLimit { .. }
                     | Request::Position { .. }
                     | Request::MoveToLimit { .. }
                     | Request::ReturnZero
@@ -1240,7 +1255,8 @@ impl Controller {
                 self.samples.clear();
                 self.stop_all();
             }
-            Request::Mode { mode, p } => {
+            Request::Mode { mode } => {
+                let p = self.mode_gain(mode);
                 if mode != Mode::Off
                     && self.status.calibration_required
                     && self.status.reference_ticks.is_none()
@@ -1248,9 +1264,7 @@ impl Controller {
                 {
                     return Err("click Start Calibration before enabling hold or follow".into());
                 }
-                if p == 255 {
-                    return Err("P must be 0..254".into());
-                }
+
                 if mode == Mode::Follow && self.status.follow_output_limit == 0 {
                     return Err("set follow output above zero before enabling follow".into());
                 }
@@ -1368,9 +1382,8 @@ impl Controller {
                     self.stop_all();
                 }
                 self.status.mode = mode;
-                self.status.p = p;
             }
-            Request::JointMode { id, mode, p } => self.set_joint_mode(io, id, mode, p)?,
+            Request::JointMode { id, mode } => self.set_joint_mode(io, id, mode)?,
             Request::Torque { id, on } => {
                 if on {
                     return Err(
@@ -1379,7 +1392,7 @@ impl Controller {
                     );
                 }
                 if let Some(id) = id {
-                    self.set_joint_mode(io, id, Mode::Off, None)?;
+                    self.set_joint_mode(io, id, Mode::Off)?;
                 } else {
                     self.stop_all();
                     self.device(
@@ -1392,12 +1405,7 @@ impl Controller {
                     self.status.mode = Mode::Off;
                 }
             }
-            Request::Gain { id, p } => {
-                self.device(io, DeviceOp::Gain { id, p })?;
-                if id.is_none() {
-                    self.status.p = p;
-                }
-            }
+            Request::OutputLimit { id, limit } => self.set_output_ceiling(io, id, limit)?,
             Request::Position { id, ticks } => self.begin_command(io, id, ticks, None)?,
             Request::MoveToLimit {
                 id,
@@ -1934,15 +1942,8 @@ mod workflow_tests {
             serde_json::from_slice::<Value>(&std::fs::read(backup).unwrap()).unwrap(),
             before
         );
-        c.execute(
-            &h.path,
-            &mut io,
-            Request::Mode {
-                mode: Mode::Hold,
-                p: 8,
-            },
-        )
-        .unwrap();
+        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Hold })
+            .unwrap();
         c.execute(&h.path, &mut io, Request::Home).unwrap();
         let expected_target = 2048. + DEFAULT_POSITION[i] * 4096. / std::f64::consts::TAU;
         assert_eq!(c.targets().unwrap()[i], expected_target.round());
@@ -1966,15 +1967,8 @@ mod workflow_tests {
             c.execute(&h.path, &mut io, set_zero(JOINT_IDS[0], 32768))
                 .is_err()
         );
-        c.execute(
-            &h.path,
-            &mut io,
-            Request::Mode {
-                mode: Mode::Hold,
-                p: 8,
-            },
-        )
-        .unwrap();
+        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Hold })
+            .unwrap();
         assert!(
             c.execute(&h.path, &mut io, set_zero(JOINT_IDS[0], 2100))
                 .is_err()
@@ -2016,24 +2010,10 @@ mod workflow_tests {
         assert!(c.execute(&h.path, &mut io, Request::Home).is_err());
         c.execute(&h.path, &mut io, Request::Enter).unwrap();
         assert_eq!(c.status.mode, Mode::Off);
-        c.execute(
-            &h.path,
-            &mut io,
-            Request::Mode {
-                mode: Mode::Follow,
-                p: 20,
-            },
-        )
-        .unwrap();
-        c.execute(
-            &h.path,
-            &mut io,
-            Request::Mode {
-                mode: Mode::Off,
-                p: 20,
-            },
-        )
-        .unwrap();
+        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Follow })
+            .unwrap();
+        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Off })
+            .unwrap();
         let mut joints = c.status.settings;
         joints[0].min_ticks = None;
         c.execute(&h.path, &mut io, Request::Settings { joints })
@@ -2057,15 +2037,8 @@ mod workflow_tests {
     fn follow_limits_output_and_restores_it_after_unload() {
         let (_d, h, mut c, mut io) = setup();
         c.execute(&h.path, &mut io, Request::Enter).unwrap();
-        c.execute(
-            &h.path,
-            &mut io,
-            Request::Mode {
-                mode: Mode::Follow,
-                p: 6,
-            },
-        )
-        .unwrap();
+        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Follow })
+            .unwrap();
         c.device(&mut io, DeviceOp::Read).unwrap();
         assert!(
             c.status
@@ -2073,15 +2046,8 @@ mod workflow_tests {
                 .iter()
                 .all(|r| r.output_limit == Some(FOLLOW_OUTPUT_LIMIT))
         );
-        c.execute(
-            &h.path,
-            &mut io,
-            Request::Mode {
-                mode: Mode::Off,
-                p: 6,
-            },
-        )
-        .unwrap();
+        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Off })
+            .unwrap();
         c.device(&mut io, DeviceOp::Read).unwrap();
         assert!(
             c.status
@@ -2104,15 +2070,8 @@ mod workflow_tests {
             },
         )
         .unwrap();
-        c.execute(
-            &h.path,
-            &mut io,
-            Request::Mode {
-                mode: Mode::Follow,
-                p: 6,
-            },
-        )
-        .unwrap();
+        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Follow })
+            .unwrap();
         c.device(&mut io, DeviceOp::Read).unwrap();
         assert_eq!(c.status.readings[0].output_limit, Some(100));
         c.execute(&h.path, &mut io, Request::Exit).unwrap();
@@ -2334,10 +2293,7 @@ mod transition_tests {
         c.execute(&h.path, &mut io, Request::Enter).unwrap();
         let (reply, receive) = oneshot::channel();
         h.queue.lock().unwrap().push_back(Pending {
-            request: Request::Mode {
-                mode: Mode::Follow,
-                p: 6,
-            },
+            request: Request::Mode { mode: Mode::Follow },
             reply,
             until: Instant::now() + Duration::from_secs(8),
         });
@@ -2485,10 +2441,7 @@ mod transition_tests {
         for req in [
             Request::Enter,
             Request::Exit,
-            Request::Mode {
-                mode: Mode::Off,
-                p: 20,
-            },
+            Request::Mode { mode: Mode::Off },
             Request::Torque {
                 id: None,
                 on: false,
@@ -2523,15 +2476,8 @@ mod transition_tests {
         c.status.active = true;
         c.last_read = None;
         let mut io = Safety::new(FakeIo::new(), SafetyConfig::default());
-        c.execute(
-            &h.path,
-            &mut io,
-            Request::Mode {
-                mode: Mode::Off,
-                p: 20,
-            },
-        )
-        .unwrap();
+        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Off })
+            .unwrap();
         assert_eq!(c.status.mode, Mode::Off);
     }
 }

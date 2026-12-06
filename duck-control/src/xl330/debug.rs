@@ -256,7 +256,7 @@ impl DynamixelIo {
                         ticks: Some(i32::from_le_bytes(state[8..12].try_into().unwrap())),
                         offset_ticks: Some(r.offset),
                         torque: Some(read::<1>(&mut self.controller, id, 64)?[0] != 0),
-                        p: u8::try_from(p).ok(),
+                        p: Some(p),
                         output_limit: Some(
                             ((u32::from(output) * 1000 + 442) / 885).min(1000) as u16
                         ),
@@ -324,8 +324,7 @@ impl DynamixelIo {
             DeviceOp::Gain { id, p } => {
                 for id in selected(*id)? {
                     registers(&mut self.controller, id)?;
-                    self.controller
-                        .write(id, 84, u16::from(*p).to_le_bytes().to_vec())?;
+                    self.controller.write(id, 84, p.to_le_bytes().to_vec())?;
                 }
             }
             DeviceOp::OutputLimit { id, limit } => {

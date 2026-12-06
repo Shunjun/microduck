@@ -114,10 +114,7 @@ mod tests {
         c.encoder_fault.bad_reads = 1;
         let (reply, mut receiver) = oneshot::channel();
         h.queue.lock().unwrap().push_back(Pending {
-            request: Request::Mode {
-                mode: Mode::Follow,
-                p: 6,
-            },
+            request: Request::Mode { mode: Mode::Follow },
             reply,
             until: Instant::now() + Duration::from_secs(1),
         });

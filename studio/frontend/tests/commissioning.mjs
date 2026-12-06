@@ -1,14 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { servoResponseCount, referenceOffsetDegrees, observedDirection, demoPose, demoDegrees, saveAndVerifyPort, debugModeRequest } from '../src/lib/commissioning.ts'
-
-test('numeric debug P validates before enabling while unload ignores an unfinished P draft', () => {
-  assert.deepEqual(debugModeRequest('follow', '8', 20), { mode: 'follow', p: 8 })
-  assert.deepEqual(debugModeRequest('off', '', 6), { mode: 'off', p: 6 })
-  assert.deepEqual(debugModeRequest('off', '999', 6), { mode: 'off', p: 6 })
-  for (const p of ['', ' ', '-1', '255', '1.5', 'NaN'])
-    assert.throws(() => debugModeRequest('hold', p, 20), /0.*254/)
-})
+import { servoResponseCount, referenceOffsetDegrees, observedDirection, demoPose, demoDegrees, saveAndVerifyPort } from '../src/lib/commissioning.ts'
 
 test('one action saves hardware, waits for reconnect, then probes and returns only the servo count', async () => {
   const calls = []
@@ -126,13 +118,13 @@ test('debug session switch exits the session rather than merely unloading', asyn
   const { setDebugEnabled } = await import('../src/lib/commissioning.ts')
   const calls = []
   const run = async (op, fields) => { calls.push([op, fields]) }
-  await setDebugEnabled(false, true, 20, { run })
+  await setDebugEnabled(false, { run })
   assert.deepEqual(calls.map(c => c[0]), ['exit'])
   calls.length = 0
-  await setDebugEnabled(true, true, 20, { run, started: () => calls.push(['started']) })
+  await setDebugEnabled(true, { run, started: () => calls.push(['started']) })
   assert.deepEqual(calls.map(c => c[0]), ['enter', 'started'])
   calls.length = 0
-  await setDebugEnabled(true, true, 20, { run: async op => calls.push(op) })
+  await setDebugEnabled(true, { run: async op => calls.push(op) })
   assert.deepEqual(calls, ['enter'])
 })
 test('resume comes from the robot temporary draft, not a previous browser step', async () => {
@@ -204,7 +196,7 @@ test('UI preset angles stay aligned with the checked-in simulation kinematics', 
 test('reopening XL330 commissioning skips zero preparation', async () => {
   const { setDebugEnabled } = await import('../src/lib/commissioning.ts')
   const calls = []
-  await setDebugEnabled(true, true, 20, { prepareZero:false, run:async (op) => calls.push(op) })
+  await setDebugEnabled(true, { prepareZero:false, run:async (op) => calls.push(op) })
   assert.deepEqual(calls, ['enter'])
 })
 
@@ -230,7 +222,7 @@ test('serial Next only probes while explicit Start prepares before following', a
   assert.deepEqual(calls, [['probe',undefined]])
   calls.length = 0
   await startZeroCalibration(run, state)
-  assert.deepEqual(calls, [['enter',undefined],['reference_prepare',undefined],['mode',{mode:'follow',p:12}]])
+  assert.deepEqual(calls, [['enter',undefined],['reference_prepare',undefined],['mode',{mode:'follow'}]])
   calls.length = 0
   await startZeroCalibration(run, {...state,active:true})
   assert.deepEqual(calls.map(c=>c[0]), ['reference_prepare','mode'])
@@ -302,15 +294,6 @@ test('batch mode selection reflects uniform actual joint modes and clears for mi
   assert.equal(uniformJointMode([]),'')
   assert.equal(uniformJointMode(undefined),'')
 })
-
-test('batch P apply sends gain only and never changes or cancels individual modes', async () => {
-  const { applyDebugGain } = await import('../src/lib/commissioning.ts')
-  const calls = []
-  await applyDebugGain(async (op,fields)=>calls.push([op,fields]), '23')
-  assert.deepEqual(calls,[['gain',{id:null,p:23}]])
-  for (const value of ['', '-1', '255', '1.2']) await assert.rejects(applyDebugGain(async ()=>{},value))
-})
-
 
 test('installation labels compare encoder mapping with the RL standard assembly', async () => {
   const { installationDirection, encoderDirection, standardEncoderDirection, beginDirectionCalibration, confirmDirectionCalibration } = await import('../src/lib/commissioning.ts')

@@ -310,15 +310,15 @@ impl<B: RegisterBus> FeetechBus<B> {
         // Write only 42..43: do not guess goal speed, time, acceleration or EEPROM gains.
         self.bus.sync_write(&self.ids, 42, &data)
     }
-    /// Update position P, preserving the servo's existing persistence setting.
+    /// Update active SRAM Kp. EEPROM 21 is only the power-up preset.
     pub fn set_position_gain(&mut self, gain: u8) -> Result<()> {
         if gain > 254 || self.ids.is_empty() {
             return Err(fail("HD1910 P gain must be 0..254 with at least one servo"));
         }
-        //Compatible: leave address 55 untouched; the operator controls persistence.
+        // Runtime mode switches must not write EEPROM or change its lock.
         self.bus
-            .sync_write(&self.ids, 21, &vec![vec![gain]; self.ids.len()])?;
-        let replies = self.bus.sync_read(&self.ids, 21, 1)?;
+            .sync_write(&self.ids, 50, &vec![vec![gain]; self.ids.len()])?;
+        let replies = self.bus.sync_read(&self.ids, 50, 1)?;
         if replies.len() != self.ids.len() || replies.iter().any(|value| value != &[gain]) {
             return Err(fail(
                 "HD1910 P gain readback did not match the requested value",
