@@ -181,7 +181,7 @@ impl Controller {
         self.status.reference_prepared = true;
         Ok(())
     }
-    fn stable_reference(&self) -> Result<[i32; NUM_JOINTS], String> {
+    pub(super) fn stable_reference(&self) -> Result<[i32; NUM_JOINTS], String> {
         self.positions()?;
         if self.any_moving()
             || self.samples.len() < 8
@@ -383,31 +383,6 @@ impl Controller {
         self.status.candidate = None;
         self.status.joint_calibrated = done;
         self.status.mirrored = mirrored;
-        Ok(())
-    }
-    pub(super) fn set_follow_limit<T: duck_control::RobotIo>(
-        &mut self,
-        io: &mut duck_control::safety::Safety<T>,
-        limit: u16,
-    ) -> Result<(), String> {
-        if limit > 1000 {
-            return Err("follow output limit must be 0..1000".into());
-        }
-        for (i, &id) in JOINT_IDS.iter().enumerate() {
-            if !self.joints[i].follows() {
-                continue;
-            }
-            if limit == 0 {
-                self.set_joint_mode(io, id, Mode::Off)?;
-            } else {
-                let cap = self.follow_cap(i, limit)?;
-                self.device(io, DeviceOp::OutputLimit { id, limit: cap })?;
-            }
-        }
-        if self.all_off() {
-            self.status.mode = Mode::Off;
-        }
-        self.status.follow_output_limit = limit;
         Ok(())
     }
 }
@@ -664,11 +639,11 @@ mod tests {
         assert_eq!(c.status.readings[0].ticks, Some(2056));
     }
     #[test]
-    fn first_pose_can_be_followed_and_saved_before_any_direction_or_limit() {
+    fn first_pose_can_be_held_and_saved_before_any_direction_or_limit() {
         let (_dir, h, mut c, mut io) = prepare();
         c.execute(&h.path, &mut io, Request::ReferencePrepare)
             .unwrap();
-        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Follow })
+        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Hold })
             .unwrap();
         let pose = c.positions().unwrap();
         for n in 0..10 {
@@ -682,7 +657,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             c.status.mode,
-            Mode::Follow,
+            Mode::Hold,
             "saving the reference must not drop support"
         );
         assert_eq!(c.targets(), previous_target);
@@ -788,48 +763,5 @@ mod tests {
             .is_err()
         );
         assert!(!h.path.exists());
-    }
-    #[test]
-    fn zero_follow_output_means_verified_unload_not_an_ambiguous_zero_register() {
-        let (_dir, h, mut c, mut io) = prepare();
-        c.execute(&h.path, &mut io, Request::ReferencePrepare)
-            .unwrap();
-        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Follow })
-            .unwrap();
-        c.execute(&h.path, &mut io, Request::FollowLimit { limit: 0 })
-            .unwrap();
-        c.device(&mut io, DeviceOp::Read).unwrap();
-        assert_eq!(c.status.mode, Mode::Off);
-        assert!(c.status.readings.iter().all(|r| r.torque == Some(false)));
-        assert!(
-            c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Follow })
-                .is_err()
-        );
-    }
-    #[test]
-    fn live_follow_output_slider_keeps_the_snapshot_for_exit() {
-        let (_dir, h, mut c, mut io) = prepare();
-        c.execute(&h.path, &mut io, Request::ReferencePrepare)
-            .unwrap();
-        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Follow })
-            .unwrap();
-        c.execute(&h.path, &mut io, Request::FollowLimit { limit: 150 })
-            .unwrap();
-        c.device(&mut io, DeviceOp::Read).unwrap();
-        assert_eq!(c.status.follow_output_limit, 150);
-        assert!(
-            c.status
-                .readings
-                .iter()
-                .all(|r| r.output_limit == Some(150))
-        );
-        c.execute(&h.path, &mut io, Request::Exit).unwrap();
-        c.device(&mut io, DeviceOp::Read).unwrap();
-        assert!(
-            c.status
-                .readings
-                .iter()
-                .all(|r| r.output_limit == Some(1000))
-        );
     }
 }

@@ -53,7 +53,8 @@ function Studio() {
   useEffect(() => {
     let live = true
     const apply = (s: DebugState) => {
-      if (live) setDevice({ simulated: s.simulated, active: s.active })
+      if (live) setDevice(previous => previous.simulated === s.simulated && previous.active === s.active
+        ? previous : { simulated: s.simulated, active: s.active })
     }
     const update = (e: Event) => apply((e as CustomEvent<DebugState>).detail)
     window.addEventListener('studio-debug-state', update)

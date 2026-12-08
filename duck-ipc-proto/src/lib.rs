@@ -720,7 +720,12 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// API 90 adds zero-only debug return, independent of direction and software limits.
 /// API 92 unifies debug gains with hardware settings and adds per-joint output ceilings.
 /// Upgrade robotd, Studio and robotctl together; debug requests no longer accept a P override.
-pub const API_VERSION: u32 = 92;
+/// API 93 adds candidate zero offset previews and independent all-servo zero persistence.
+/// Upgrade robotd, Studio and robotctl together before using the new zero editor.
+/// API 94 removes servo debug follow mode and uses sustained load protection.
+/// API 95 adds joint adjustment saves with zero fine tuning and deferred output ceilings.
+/// Upgrade robotd, Studio and robotctl together before using this adjustment editor.
+pub const API_VERSION: u32 = 95;
 
 /// The observation width every policy this robot family runs is built against.
 ///

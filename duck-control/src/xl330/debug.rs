@@ -46,7 +46,7 @@ fn refresh_limits(j: &mut JointSetting, min: i32, max: i32) {
     j.min_ticks = Some(min);
     j.max_ticks = Some(max);
 }
-//Compatible: shared follow feedback uses bit 10 as sign. XL330 source is PWM output,
+//Compatible: shared load feedback uses bit 10 as sign. XL330 source is PWM output,
 // not a load cell or a measurement of physical joint torque.
 fn pwm_feedback(pwm: i16) -> Result<u16> {
     if !(-885..=885).contains(&pwm) {
@@ -220,6 +220,26 @@ impl DynamixelIo {
             joints,
         })
     }
+    pub(super) fn snapshot_joint(&mut self, id: u8) -> Result<Snapshot> {
+        Ok(Snapshot {
+            driver: Driver::Xl330,
+            joints: vec![registers(&mut self.controller, id)?],
+        })
+    }
+    pub(super) fn apply_debug_joint(&mut self, target: &Snapshot) -> Result<()> {
+        if target.joints.len() != 1 {
+            return Err(error("invalid selected-servo snapshot"));
+        }
+        let id = target.joints[0].id;
+        let on = read::<1>(&mut self.controller, id, 64)?[0];
+        let goal = read::<4>(&mut self.controller, id, 116)?;
+        apply(&mut self.controller, target)?;
+        if on == 1 {
+            self.controller.write(id, 116, goal.to_vec())?;
+            self.controller.write(id, 64, vec![1])?;
+        }
+        Ok(())
+    }
     pub(super) fn apply_calibration(&mut self, snapshot: &Snapshot) -> Result<()> {
         apply(&mut self.controller, snapshot)?;
         for r in &snapshot.joints {
@@ -278,7 +298,7 @@ impl DynamixelIo {
             DeviceOp::CommissioningPosition { id, ticks } => {
                 commissioning_position(&mut self.controller, *id, *ticks)?;
             }
-            DeviceOp::Position { id, ticks } | DeviceOp::FollowPosition { id, ticks } => {
+            DeviceOp::Position { id, ticks } => {
                 let i = JOINT_IDS
                     .iter()
                     .position(|j| j == id)
@@ -470,7 +490,7 @@ mod tests {
         assert_eq!(settings[0].zero_ticks, Some(2048));
     }
     #[test]
-    fn pwm_follow_feedback_is_signed_output_percentage() {
+    fn pwm_load_feedback_is_signed_output_percentage() {
         assert_eq!(pwm_feedback(885).unwrap(), 1000);
         assert_eq!(pwm_feedback(-885).unwrap(), 0x400 | 1000);
         assert!(pwm_feedback(886).is_err());

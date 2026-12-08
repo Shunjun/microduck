@@ -71,7 +71,7 @@ test('confirmed mouth coordinates supply animation, arrow axis and focus without
   assert.deepEqual(APPROVED_MOUTH_AXIS.position_mm,[3.1,0,-18])
   const hinge=approved.bodies.find(b=>b.joint===9)
   close(hinge.p,[.0031,0,-.018])
-  assert.ok(hinge.axis[1]<-.999999)
+  assert.ok(hinge.axis[1]>.999999)
   assert.equal(source.bodies.some(b=>b.joint===9),false)
   assert.ok(jointCamera(approved,APPROVED_MOUTH_AXIS.reference_pose_rad,null,9,.8,.3))
   const meta=JSON.parse(await readFile(new URL('../public/duck.parts.json',import.meta.url),'utf8'))
@@ -83,4 +83,28 @@ test('confirmed mouth coordinates supply animation, arrow axis and focus without
     assert.equal(distance>1e-6,name!=='soft_mouth_top')
   }
   assert.throws(()=>approvedMouthModel(source,'wrong'),/模型版本/)
+})
+
+test('positive mouth calibration opens downward and negative angles rotate the opposite way', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const { parseMesh, rotateVector } = await import('../src/lib/preview.js')
+  const { approvedMouthModel, APPROVED_MOUTH_AXIS } = await import('../src/lib/mouth-axis-approved.js')
+  const { modelFingerprint } = await import('../src/lib/model-fingerprint.js')
+  const { directionDemoSign } = await import('../src/lib/commissioning.ts')
+  const raw = await readFile(new URL('../../assets/duck.bin', import.meta.url))
+  const buffer = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength)
+  const model = approvedMouthModel(parseMesh(buffer), modelFingerprint(buffer))
+  const metadata = JSON.parse(await readFile(new URL('../public/duck.parts.json', import.meta.url), 'utf8'))
+  const jaw = model.parts[metadata.parts.indexOf('jaw')]
+  function vertices(degrees) {
+    const angles = [...APPROVED_MOUTH_AXIS.reference_pose_rad]
+    angles[9] = degrees * Math.PI / 180
+    const pose = composePose(bodyPoses(model.bodies, angles, null).poses[jaw.body], jaw)
+    return model.meshes[jaw.mesh].vertices.map(vertex => rotateVector(pose.q, vertex).map((x, i) => x + pose.p[i]))
+  }
+  const neutral = vertices(0)
+  const tip = neutral.reduce((best, p, i) => p[0] > neutral[best][0] ? i : best, 0)
+  assert.equal(directionDemoSign(9), 1, 'mouth calibration requests opening only')
+  assert.ok(vertices(10)[tip][2] < neutral[tip][2], 'positive angle must lower the front of the lower beak')
+  assert.ok(vertices(-10)[tip][2] > neutral[tip][2], 'negative angle must rotate in the opposite direction')
 })

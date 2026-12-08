@@ -194,6 +194,36 @@ impl<T: RobotIo> Safety<T> {
     pub fn calibration_snapshot(&mut self) -> Result<crate::servo_calibration::Snapshot, IoError> {
         self.io.calibration_snapshot()
     }
+    pub fn calibration_snapshot_joint(
+        &mut self,
+        id: u8,
+    ) -> Result<crate::servo_calibration::Snapshot, IoError> {
+        self.io.calibration_snapshot_joint(id)
+    }
+    pub fn calibration_apply_joint(
+        &mut self,
+        snapshot: &crate::servo_calibration::Snapshot,
+    ) -> Result<(), IoError> {
+        self.io.calibration_apply_joint(snapshot)
+    }
+    pub fn servo_configure_joint(
+        &mut self,
+        joint: crate::servo_debug::JointSetting,
+    ) -> Result<(), IoError> {
+        self.io.servo_configure_joint(joint)
+    }
+    pub fn calibration_apply_limits(
+        &mut self,
+        snapshot: &crate::servo_calibration::Snapshot,
+    ) -> Result<(), IoError> {
+        self.io.calibration_apply_limits(snapshot)
+    }
+    pub fn calibration_apply_ram_offsets(
+        &mut self,
+        snapshot: &crate::servo_calibration::Snapshot,
+    ) -> Result<(), IoError> {
+        self.io.calibration_apply_ram_offsets(snapshot)
+    }
     pub fn calibration_apply(
         &mut self,
         snapshot: &crate::servo_calibration::Snapshot,
@@ -201,6 +231,10 @@ impl<T: RobotIo> Safety<T> {
         self.gain = None;
         self.io.calibration_apply(snapshot)
     }
+    pub fn servo_inspect(&mut self, id: u8) -> Result<serde_json::Value, IoError> {
+        self.io.servo_inspect(id)
+    }
+
     pub fn servo_debug(
         &mut self,
         op: &crate::servo_debug::DeviceOp,

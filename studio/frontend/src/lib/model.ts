@@ -39,12 +39,22 @@ export interface Reading {
 
 export interface JointState {
   id: number
-  mode: 'off' | 'hold' | 'follow' | 'moving'
+  mode: 'off' | 'hold' | 'moving'
   target_ticks: number | null
   output_ceiling: number | null
 }
 
+export interface ZeroOffsetJoint {
+  id: number
+  start_ticks: number
+  hardware_offset: number
+  initial_offset: number
+  candidate_offset: number
+  target_ticks: number
+}
+
 export interface DebugState {
+  zero_offset_editor: ZeroOffsetJoint[] | null
   joint_states: JointState[]
   calibration_checkpoint: boolean
   reference_prepared: boolean
@@ -52,10 +62,9 @@ export interface DebugState {
   calibration_temporary: boolean
   active: boolean
   simulated: boolean
-  mode: 'off' | 'hold' | 'follow'
+  mode: 'off' | 'hold'
   p: number
-  follow_output_limit: number
-  follow_soft: boolean[]
+  debug_output_limit: number
   reference_ticks: number[] | null
   joint_calibrated: boolean[]
   mirrored: boolean[]

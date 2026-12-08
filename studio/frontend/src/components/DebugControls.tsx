@@ -23,19 +23,19 @@ import { JointModeControl } from './JointModeControl'
 import { JointOutputLimit } from './JointOutputLimit'
 import { JointAngleMove } from './JointAngleMove'
 import { canEditZero, jointLimits, POSITION_MIN_TICKS, POSITION_MAX_TICKS } from '@/lib/calibration'
-import { installationDirection, encoderDirection, referenceOffsetDegrees, setDebugEnabled, jointMotionProblem, uniformJointMode } from '@/lib/commissioning'
+import { installationDirection, encoderDirection, setDebugEnabled, jointMotionProblem, uniformJointMode } from '@/lib/commissioning'
 
 interface SessionProps {
   session: DebugSession
 }
-const modes = { off: '卸力', hold: '固定保持', follow: '柔顺跟随' }
+const modes = { off: '卸力', hold: '固定保持' }
 interface ToolbarProps extends SessionProps {
   driver?: string
   commissioning?: boolean
   started?: () => void
 }
 export function DebugToolbar({ session, commissioning = false, started, driver = 'feetech1910' }: ToolbarProps) {
-  const { state, busy, run } = session
+  const { state, run } = session
   const { act, confirm } = useFeedback()
   const id = useId()
   const [changing, setChanging] = useState(false)
@@ -45,18 +45,18 @@ export function DebugToolbar({ session, commissioning = false, started, driver =
     Number.isInteger(j.zero_ticks) || (capturedZero && Number.isInteger(capturedZero[index])))
   const zeroProblem = !state?.active ? '请先开启调试模式'
     : !zeroReady ? '请先采集模型零位'
-    : state.joint_states.some(j => j.mode === 'off') ? '请先启用所有关节的保持或跟随'
+    : state.joint_states.some(j => j.mode === 'off') ? '请先启用所有关节的固定保持'
     : state.joint_states.some(j => j.mode === 'moving') ? '请等待当前运动完成'
     : !session.fresh ? '等待新鲜关节回读' : null
   const homeProblem = !state?.active ? '请先开启调试模式'
     : !state.settings.every(j => jointLimits(j) && j.zero_ticks != null) ? '请先完成所有关节的零位、方向与限位'
-    : state.joint_states.some(j => j.mode === 'off') ? '请先启用所有关节的保持或跟随'
+    : state.joint_states.some(j => j.mode === 'off') ? '请先启用所有关节的固定保持'
     : state.joint_states.some(j => j.mode === 'moving') ? '请等待当前运动完成'
     : !session.fresh ? '等待新鲜关节回读' : null
   return <div className="flex flex-wrap items-center gap-3">
     <Field orientation="horizontal" className="w-auto">
       <FieldLabel htmlFor={id}>调试模式</FieldLabel>
-      <Switch id={id} checked={!!state?.active} disabled={busy || changing || !state}
+      <Switch id={id} checked={!!state?.active} disabled={changing || !state}
         onCheckedChange={async enabled => {
           if (!(await confirm(enabled ? '开启调试模式？' : '关闭调试模式？', enabled
             ? '请先扶稳鸭子。进入调试会暂停正常运动并卸力，恢复已保存进度。'
@@ -68,13 +68,13 @@ export function DebugToolbar({ session, commissioning = false, started, driver =
     </Field>
     <Badge variant="secondary">{state?.simulated ? '模拟设备 · ' : ''}{state?.active ? commissioning ? '标定中' : '已开启' : '已关闭'}</Badge>
     <Button size="sm" variant="outline" title={zeroProblem ?? undefined}
-      disabled={busy || !!zeroProblem}
+      disabled={!!zeroProblem}
       onClick={async () => {
         if (await confirm('回到模型 0 位？', '所有关节将前往已标定的模型零位，不要求先设置方向和机械限位。请扶稳鸭子，并确认关节活动空间。'))
           await act(() => run('return_zero'), '零位请求已发送')
       }}>回到 0 位</Button>
     <Button size="sm" variant="outline" title={homeProblem ?? undefined}
-      disabled={busy || !!homeProblem}
+      disabled={!!homeProblem}
       onClick={async () => {
         if (await confirm('回到标准站姿？', '各关节将前往 RL 标准站姿的预设角度。请扶稳鸭子，并确认关节活动空间。'))
           await act(() => run('home'), '标准站姿请求已发送')
@@ -85,7 +85,7 @@ export function DebugToolbar({ session, commissioning = false, started, driver =
 
 interface ModesProps extends SessionProps { needsReference?: boolean }
 function Modes({ session, needsReference = false }: ModesProps) {
-  const { state, busy, run } = session
+  const { state, run } = session
   const { act } = useFeedback()
   const batchMode = uniformJointMode(state?.joint_states)
   async function change(mode: DebugState['mode']) {
@@ -94,10 +94,10 @@ function Modes({ session, needsReference = false }: ModesProps) {
   return <div className="flex flex-wrap items-center gap-3">
     <span className="text-sm text-muted-foreground">批量保持方式</span>
     <ToggleGroup aria-label="批量保持方式" type="single" variant="outline" size="sm"
-      disabled={!state?.active || busy} value={batchMode}
-      onValueChange={v => { if (v === 'off' || v === 'hold' || v === 'follow') void change(v) }}>
+      disabled={!state?.active} value={batchMode}
+      onValueChange={v => { if (v === 'off' || v === 'hold') void change(v) }}>
       {Object.entries(modes).map(([mode, label]) => <ToggleGroupItem key={mode} value={mode}
-        disabled={mode !== 'off' && ((needsReference && !state?.reference_prepared) || (mode === 'hold' && !state?.settings.every(jointLimits)))}>{label}</ToggleGroupItem>)}
+        disabled={mode !== 'off' && ((needsReference && !state?.reference_prepared) || (mode === 'hold' && !state?.calibration_required && !state?.settings.every(jointLimits)))}>{label}</ToggleGroupItem>)}
     </ToggleGroup>
     {state && !batchMode && <Badge variant="secondary">独立控制</Badge>}
 
@@ -113,11 +113,11 @@ interface TableProps {
   applied?: (value: boolean, changed?: boolean) => void
 }
 export function JointTable({ session, driver, selected, onSelect, edit = true, applied }: TableProps) {
-  const { state, run, busy } = session
+  const { state, run } = session
   const { act } = useFeedback()
   const [draft, setDraft] = useState<Record<number, Partial<Joint>>>({})
   if (!state) return null
-  const disabled = !state.active || busy || state.joint_states.length !== 15 || state.joint_states.some(joint => joint.mode !== 'off')
+  const disabled = !state.active || state.joint_states.length !== 15 || state.joint_states.some(joint => joint.mode !== 'off')
   const set = (id: number, change: Partial<Joint>) => {
     applied?.(false)
     setDraft((prev) => ({ ...prev, [id]: { ...prev[id], ...change } }))
@@ -153,122 +153,55 @@ export function JointTable({ session, driver, selected, onSelect, edit = true, a
         (session.fresh ? '实时回读' : state.active ? '反馈已过期' : '未采样')
       }
     >
-      <Table>
-        <TableHeader>
+      <div className="[&>[data-slot=table-container]]:max-h-[min(60vh,32rem)] [&>[data-slot=table-container]]:overflow-auto">
+      <Table className="text-xs [&_td]:px-2 [&_td]:py-1.5 [&_th]:h-8">
+        <TableHeader className="sticky top-0 z-10 bg-card">
           <TableRow>
-            {[
-              '关节 / ID',
-              '编码器',
-              'P',
-              '输出上限',
-              '电压 / 温度',
-              '零位',
-              '方向', '限位范围', '目标角度（模型 0°）', '运行模式 / 扭矩',
-            ].map((v) => (
-              <TableHead key={v}>{v}</TableHead>
-            ))}
+            {['关节', '位置 / 零位', 'P · 电压 · 温度', '输出上限', '方向 / 限位', '目标角度', '模式'].map(v => <TableHead key={v}>{v}</TableHead>)}
           </TableRow>
         </TableHeader>
         <TableBody>
           {jointDisplayOrder.map(i => {
             const joint = state.settings[i]
             const j = { ...joint, ...draft[joint.id] }
-            const r = state.readings.find((v) => v.id === j.id)
-            const rowDisabled = !state.active || busy || state.joint_states.find(item => item.id === j.id)?.mode !== 'off'
-            const angle =
-              r?.ticks != null && joint.zero_ticks != null && joint.direction
-                ? (((r.ticks - joint.zero_ticks) * joint.direction * 360) / 4096).toFixed(1) + '°'
-                : '未标定'
-            return (
-              <TableRow key={j.id} data-state={selected === i ? 'selected' : undefined}>
-                <TableCell title={state.names[i]}>
-                  {onSelect ? (
-                    <Button variant="ghost" size="sm" onClick={() => onSelect(i)}>
-                      {labels[i]} / {j.id}
-                    </Button>
-                  ) : (
-                    labels[i] + ' / ' + j.id
-                  )}
-                </TableCell>
-                <TableCell title={r?.error || undefined}>
-                  {r?.error ?? r?.ticks ?? '—'}
-                  {state.reference_ticks && <small className="block text-xs text-muted-foreground">
-                    {referenceOffsetDegrees(r?.ticks, state.reference_ticks[i], joint.direction) == null
-                      ? '已记录零点 · 方向待确认'
-                      : referenceOffsetDegrees(r?.ticks, state.reference_ticks[i], joint.direction)!.toFixed(2) + '° · 相对采集姿态'}
-                  </small>}
-                  {!state.reference_ticks && <small className="block text-xs text-muted-foreground">{angle}</small>}
-                </TableCell>
-                <TableCell>{r?.p ?? '—'}</TableCell>
-                <TableCell><JointOutputLimit session={session} id={j.id} label={labels[i]} /></TableCell>
-                <TableCell>
-                  {r?.voltage == null ? '—' : r.voltage.toFixed(1) + ' V'} /{' '}
-                  {r?.temperature == null ? '—' : r.temperature + '°'}
-                </TableCell>
-                <TableCell>{j.zero_ticks ?? '—'}</TableCell>
-                {edit ? (
-                  <>
-                    <TableCell>
-                      <Choice
-                        compact
-                        disabled={rowDisabled || !driver}
-                        label={labels[i] + '方向'}
-                        value={String(installationDirection(j.direction, driver, j.id) ?? 'unset')}
-                        options={[
-                          ['unset', '未设置'],
-                          ['1', '正向'],
-                          ['-1', '反向'],
-                        ]}
-                        onChange={(v) => set(j.id, { direction: v === 'unset' ? null : encoderDirection(v === '1' ? 1 : -1, driver, j.id) })}
-                      />
-                    </TableCell>
-                    <TableCell>
-                      <div className="flex flex-col gap-1.5">
-                    {(['min_ticks', 'max_ticks'] as const).map((key, k) => (
-                      <div key={key} className="flex items-center gap-2">
-                        <span className="text-xs text-muted-foreground">{k ? '最大' : '最小'}</span>
-                        <Input
-                          type="number"
-                          min={POSITION_MIN_TICKS}
-                          max={POSITION_MAX_TICKS}
-                          step={1}
-                          className="w-22"
-                          density="compact"
-                          disabled={rowDisabled}
-                          aria-label={labels[i] + (k ? '最大位置' : '最小位置')}
-                          value={j[key] ?? ''}
-                          onChange={(e) =>
-                            set(j.id, {
-                              [key]: e.target.value === '' ? null : Number(e.target.value),
-                            })
-                          }
-                        />
-                      </div>
-                    ))}
-                      </div>
-                    </TableCell>
-                  </>
-                ) : <>
-                  <TableCell>{!driver ? '—' : installationDirection(j.direction, driver, j.id) === 1 ? '正向' : j.direction != null ? '反向' : '未确认'}{state.mirrored?.[i] && <small className="block text-xs text-muted-foreground">镜像推导</small>}</TableCell>
-                  <TableCell>
-                    <span className="whitespace-nowrap font-mono tabular-nums">{j.min_ticks ?? '—'} ～ {j.max_ticks ?? '—'}</span>
-                    {state.reference_ticks && <small className="block whitespace-nowrap text-xs text-muted-foreground">
-                      {referenceOffsetDegrees(j.min_ticks, state.reference_ticks[i], j.direction)?.toFixed(2) ?? '—'}° ～ {referenceOffsetDegrees(j.max_ticks, state.reference_ticks[i], j.direction)?.toFixed(2) ?? '—'}°
-                    </small>}
-                  </TableCell>
-                </>}
-                <TableCell><JointAngleMove session={session} index={i} /></TableCell>
-                <TableCell>
-                  <div className="flex items-center gap-2">
-                    <JointModeControl session={session} id={j.id} label={labels[i]} />
-                    <small className="whitespace-nowrap text-xs text-muted-foreground">{r?.torque == null ? '扭矩未知' : r.torque ? '已使能' : '已卸力'}</small>
-                  </div>
-                </TableCell>
-              </TableRow>
-            )
+            const r = state.readings.find(v => v.id === j.id)
+            const rowDisabled = !state.active || state.joint_states.find(item => item.id === j.id)?.mode !== 'off'
+            const angle = r?.ticks != null && joint.zero_ticks != null && joint.direction
+              ? ((r.ticks - joint.zero_ticks) * joint.direction * 360 / 4096).toFixed(1) + '°' : null
+            const direction = !driver ? '—' : installationDirection(j.direction, driver, j.id) === 1 ? '正向' : j.direction != null ? '反向' : '未确认'
+            return <TableRow key={j.id} data-state={selected === i ? 'selected' : undefined}>
+              <TableCell title={state.names[i]}>
+                {onSelect ? <Button variant="ghost" size="xs" onClick={() => onSelect(i)}>{labels[i]} <span className="text-muted-foreground">{j.id}</span></Button>
+                  : <span>{labels[i]} <span className="text-muted-foreground">{j.id}</span></span>}
+              </TableCell>
+              <TableCell title={r?.error || '当前编码器 / 模型零位'}>
+                {r?.error ? <span className="text-destructive">读取异常</span> : <span className="font-mono tabular-nums">{r?.ticks ?? '—'} <span className="text-muted-foreground">/ {j.zero_ticks ?? '—'}{angle && ` · ${angle}`}</span></span>}
+              </TableCell>
+              <TableCell className="tabular-nums" title="P · 供电电压 · 温度">{r?.p ?? '—'} <span className="text-muted-foreground">· {r?.voltage?.toFixed(1) ?? '—'}V · {r?.temperature ?? '—'}°C</span></TableCell>
+              <TableCell><JointOutputLimit compact session={session} id={j.id} label={labels[i]} /></TableCell>
+              <TableCell>
+                {edit ? <div className="flex items-center gap-1.5">
+                  <div className="w-20"><Choice compact disabled={rowDisabled || !driver} label={labels[i] + '方向'}
+                    value={String(installationDirection(j.direction, driver, j.id) ?? 'unset')}
+                    options={[["unset", "未设置"], ["1", "正向"], ["-1", "反向"]]}
+                    onChange={v => set(j.id, { direction: v === 'unset' ? null : encoderDirection(v === '1' ? 1 : -1, driver, j.id) })} /></div>
+                  {(['min_ticks', 'max_ticks'] as const).map((key, k) => <Input key={key} type="number"
+                    min={POSITION_MIN_TICKS} max={POSITION_MAX_TICKS} step={1} className="w-18" density="compact"
+                    disabled={rowDisabled} aria-label={labels[i] + (k ? '最大位置' : '最小位置')} title={k ? '最大位置' : '最小位置'}
+                    value={j[key] ?? ''} onChange={e => set(j.id, { [key]: e.target.value === '' ? null : Number(e.target.value) })} />)}
+                </div> : <span className="tabular-nums" title={state.mirrored?.[i] ? '由对侧镜像推导' : undefined}>{direction} <span className="text-muted-foreground">· {j.min_ticks ?? '—'} ～ {j.max_ticks ?? '—'}</span></span>}
+              </TableCell>
+              <TableCell><JointAngleMove compact session={session} index={i} /></TableCell>
+              <TableCell><div className="flex items-center gap-1.5">
+                <span aria-label={r?.torque == null ? '扭矩未知' : r.torque ? '已使能' : '已卸力'} title={r?.torque == null ? '扭矩未知' : r.torque ? '已使能' : '已卸力'}
+                  className={r?.torque ? 'size-1.5 shrink-0 rounded-full bg-live' : 'size-1.5 shrink-0 rounded-full bg-muted-foreground/40'} />
+                <JointModeControl compact session={session} id={j.id} label={labels[i]} />
+              </div></TableCell>
+            </TableRow>
           })}
         </TableBody>
       </Table>
+      </div>
       {edit && (
         <div className="mt-4 flex flex-wrap items-center gap-3">
           <Button disabled={disabled} onClick={apply}>
@@ -289,11 +222,11 @@ interface JointEditorProps {
   onIndex: (i: number) => void
 }
 export function JointZeroControl({ session, index, onIndex }: JointEditorProps) {
-  const { state, busy, run } = session
+  const { state, run } = session
   const j = state!.settings[index]
   const [zero, setZero] = useState<string | null>(null)
   const { act, confirm } = useFeedback()
-  const zeroDisabled = busy || !canEditZero(state!, j)
+  const zeroDisabled = !canEditZero(state!, j)
   async function saveZero() {
     const value = Number(zero ?? j.zero_ticks)
     if (
@@ -342,12 +275,12 @@ export function JointZeroControl({ session, index, onIndex }: JointEditorProps) 
 }
 
 export function JointEditor({ session, index, onIndex }: JointEditorProps) {
-  const { state, busy, run, fresh } = session
+  const { state, run, fresh } = session
   const j = state!.settings[index]
   const reading = state!.readings.find((v) => v.id === j.id)
   const [ticks, setTicks] = useState(String(reading?.ticks ?? j.zero_ticks ?? ''))
   const { act } = useFeedback()
-  const disabled = busy || !state!.active
+  const disabled = !state!.active
   const motionProblem = jointMotionProblem(state!, fresh, j.id)
   const positionDisabled = disabled || !!motionProblem
   const min = 0, max = 4095
@@ -404,7 +337,7 @@ export function JointEditor({ session, index, onIndex }: JointEditorProps) {
 }
 
 export function CalibrationPose({ session, saved }: SessionProps & { saved?: () => void }) {
-  const { state, busy, run } = session
+  const { state, run } = session
   const { act, confirm } = useFeedback()
   return (
     <div className="grid gap-4 lg:grid-cols-[1.15fr_1fr]">
@@ -413,12 +346,12 @@ export function CalibrationPose({ session, saved }: SessionProps & { saved?: () 
       </div>
       <Panel
         title="按标准站姿重新校准"
-        description="按需启用柔顺跟随，全部关节稳定至少 1 秒后采集。这里会扣除标准站姿的预设角度；新装机的全 0° 校准请使用初始化引导。"
+        description="按图示摆好姿态，全部关节稳定至少 1 秒后采集。这里会扣除标准站姿的预设角度；新装机的全 0° 校准请使用初始化引导。"
       >
         <FieldGroup>
           <div className="flex flex-wrap gap-2">
             <Button
-              disabled={!state?.active || busy}
+              disabled={!state?.active}
               onClick={async () => {
                 if (await confirm('按标准站姿重新校准？', '请确认实物与图中的 RL 标准站姿一致。本操作会扣除标准站姿的预设角度，再将零位写入舵机。'))
                   if (await act(async () => { await run('capture'); await run('save') }, '舵机零位、方向与限位已保存')) saved?.()
@@ -428,7 +361,7 @@ export function CalibrationPose({ session, saved }: SessionProps & { saved?: () 
             </Button>
             {state?.candidate && <Button
               variant="outline"
-              disabled={!state?.active || busy}
+              disabled={!state?.active}
               onClick={async () => {
                 if (
                   await confirm(

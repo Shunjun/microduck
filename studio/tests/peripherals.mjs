@@ -31,7 +31,7 @@ async function call(method, params = {}) {
   } finally { clearTimeout(timer); socket.destroy() }
 }
 async function start() {
-  child = spawn(join(root, 'target/debug/robotd'), ['--fake', '--no-policy', '--params', config, '--socket', path], { cwd: root })
+  child = spawn(join(root, 'target/debug/robotd'), ['--fake', '--no-policy', '--params', config, '--socket', path, '--servo-calibration', join(work, 'calibration.json')], { cwd: root })
   child.stdout.on('data', b => { log += b }); child.stderr.on('data', b => { log += b })
   for (let i = 0; i < 120; i++) {
     if (child.exitCode !== null) throw Error('fake robotd exited: ' + log)

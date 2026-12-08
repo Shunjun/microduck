@@ -122,7 +122,7 @@ export function HardwareForm({ info, refresh, wizard = false, servoVerified = fa
               />
               <TextField
                 label="卸力 P"
-                hint="柔顺跟随及摔倒时使用的全局低增益。飞特默认 2；完全卸力仍关闭扭矩。"
+                hint="摔倒保护时使用的全局低增益。飞特默认 2；完全卸力仍关闭扭矩。"
                 value={limp}
                 onChange={(e) => setLimp(e.target.value)}
                 type="number"

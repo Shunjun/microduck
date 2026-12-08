@@ -5049,7 +5049,9 @@ async fn run_io_session<T: RobotIo>(
         }
 
         last_targets = targets;
-        if !reopened || bringup != Bringup::Limp {
+        // HD1910 goal writes can re-enable output. A released debug session or
+        // robot.relax must stay silent until explicit init/enable leaves Limp.
+        if !powered_off && bringup != Bringup::Limp {
             match safety.apply(targets, hold, gain) {
                 Ok(applied) => limits.extend(applied.limits),
                 Err(e) => tracing::warn!(error = %e, "bus write failed"),
@@ -5216,7 +5218,7 @@ async fn run_io_session<T: RobotIo>(
                     .is_none()
                     .then_some(duck_control::model::GOAL_PWM_MAX)
             };
-            if (!reopened || bringup != Bringup::Limp)
+            if (!powered_off && bringup != Bringup::Limp)
                 && last_goal_pwm.is_none_or(|t| t.elapsed() >= GOAL_PWM_INTERVAL)
                 && let Some(pwm) = want
             {
@@ -9065,10 +9067,12 @@ mod tests {
         let loop_state = Arc::clone(&s);
         let handle = tokio::spawn(async move {
             let mut io = FakeIo::at(DEFAULT_POSITION);
+            let intents = Arc::new(Intents::new());
+            intents.request_init();
             control_loop(
                 Borrowed(&mut io),
                 loop_state,
-                Arc::new(Intents::new()),
+                intents,
                 params,
                 PathBuf::from("/nonexistent/robotd.toml"),
                 Duration::from_millis(2),
@@ -9538,14 +9542,9 @@ mod tests {
         );
     }
 
-    /// **The startup invariant.** The loop must command the pose it *found*, not the home
-    /// pose and nothing interpolated — an update restarting `robotd` while the robot stands
-    /// must not move it.
-    ///
-    /// `frozen()` so the fake robot does not follow commands: if the loop were re-reading
-    /// and re-adopting each tick, a tracking fake would hide the bug.
+    /// Startup reads and publishes the pose without sending a goal that could enable output.
     #[tokio::test]
-    async fn the_loop_holds_the_pose_it_started_in() {
+    async fn the_loop_does_not_command_the_pose_it_started_in() {
         let mut resting = DEFAULT_POSITION;
         resting[0] = 0.42; // deliberately not the home pose
         let io = FakeIo::at(resting).frozen();
@@ -9570,10 +9569,9 @@ mod tests {
         s.shutdown.store(true, Ordering::Relaxed);
         handle.await.unwrap();
 
-        let written = rx.recv().unwrap().expect("the loop must command something");
-        assert_eq!(
-            written.positions, resting,
-            "the loop moved the robot instead of holding where it found it"
+        assert!(
+            rx.recv().unwrap().is_none(),
+            "startup must not write a goal before explicit init/enable"
         );
     }
 
@@ -10142,10 +10140,10 @@ mod tests {
         s.shutdown.store(true, Ordering::Relaxed);
         handle.await.unwrap();
 
-        // And it still adopted the pose it found rather than the home pose — waiting must
-        // not cost the startup invariant.
-        let written = rx.recv().unwrap().expect("the loop must command something");
-        assert_eq!(written.positions, resting);
+        assert!(
+            rx.recv().unwrap().is_none(),
+            "bus recovery must not start position output"
+        );
     }
 
     /// **The invariant the battery field lives or dies by.** A flat pack must be reported and
@@ -11769,6 +11767,98 @@ mod tests {
         assert_eq!(
             io.writes, 0,
             "a fresh init is required even if the last owner was driving"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unloaded_control_never_writes_goals_gains_or_output_limits() {
+        struct AuditedIo {
+            fake: FakeIo,
+            unpowered_writes: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl AuditedIo {
+            fn output(&self) {
+                if self.fake.torque != Some(true) {
+                    self.unpowered_writes.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        impl RobotIo for AuditedIo {
+            fn read(&mut self) -> duck_control::io::Result<duck_control::Sensors> {
+                self.fake.read()
+            }
+            fn write(
+                &mut self,
+                target: &duck_control::JointTargets,
+            ) -> duck_control::io::Result<()> {
+                self.output();
+                self.fake.write(target)
+            }
+            fn set_gain(&mut self, p: u16) -> duck_control::io::Result<()> {
+                self.output();
+                self.fake.set_gain(p)
+            }
+            fn set_goal_pwm(&mut self, limit: u16) -> duck_control::io::Result<()> {
+                self.output();
+                self.fake.set_goal_pwm(limit)
+            }
+            fn set_torque(&mut self, on: bool) -> duck_control::io::Result<()> {
+                self.fake.set_torque(on)
+            }
+            fn reboot(&mut self, id: u8) -> duck_control::io::Result<()> {
+                self.fake.reboot(id)
+            }
+            fn slow_sensors(&mut self) -> duck_control::io::Result<duck_control::SlowSensors> {
+                self.fake.slow_sensors()
+            }
+        }
+        let mut params = Params::default();
+        params.policy.enabled = false;
+        let state = Arc::new(RobotState::new(
+            &params,
+            Path::new("/test/robotd.toml"),
+            false,
+            false,
+        ));
+        let intents = Arc::new(Intents::new());
+        let unpowered_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut io = AuditedIo {
+            fake: FakeIo::at(DEFAULT_POSITION).frozen(),
+            unpowered_writes: unpowered_writes.clone(),
+        };
+        let operator = async {
+            while state.ticks.load(Ordering::Relaxed) < 5 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            // An explicit init is still allowed to hold without running a policy.
+            intents.request_init();
+            while state.ticks.load(Ordering::Relaxed) < 10 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            intents.request_relax();
+            while state.ticks.load(Ordering::Relaxed) < 15 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            state.shutdown.store(true, Ordering::Relaxed);
+        };
+        tokio::join!(
+            control_loop_probe_with(
+                &mut io,
+                state.clone(),
+                intents.clone(),
+                Duration::from_millis(2)
+            ),
+            operator
+        );
+        assert_eq!(io.fake.torque, Some(false));
+        assert!(
+            io.fake.writes > 0,
+            "explicit init must still drive its homing ramp"
+        );
+        assert_eq!(
+            unpowered_writes.load(Ordering::Relaxed),
+            0,
+            "startup and relax must not send goals, gains or output ceilings"
         );
     }
 

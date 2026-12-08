@@ -27,11 +27,10 @@ export const configuredDirection = (direction?: number | null): 1 | -1 => direct
 // Backend `direction` remains the raw encoder-to-RL multiplier. UI installation
 // direction is relative to the standard assembly, never the encoder sign alone.
 export function standardEncoderDirection(driver: string | undefined, id: number): 1 | -1 {
-  // Standard assembly: reference directions.json records all 15 HD1910 signs -1.
-  // Our mouth preview axis was subsequently reversed to make positive mean open,
-  // so ID 34 has the opposite baseline to that reference. XL330 is unchanged.
+  // The reference HD1910 assembly maps increasing model angles to decreasing ticks.
+  // ID 34 is included: opening the physical beak decreases its encoder reading.
   const ids = [20, 21, 22, 23, 24, 30, 31, 32, 33, 34, 10, 11, 12, 13, 14]
-  return driver === 'feetech1910' && ids.includes(id) && id !== 34 ? -1 : 1
+  return driver === 'feetech1910' && ids.includes(id) ? -1 : 1
 }
 export function installationDirection(direction: number | null | undefined, driver: string | undefined, id: number): 1 | -1 | null {
   if (direction !== 1 && direction !== -1) return null
@@ -87,19 +86,6 @@ export function validGuidedEndpoints(first: number | undefined, second: number |
   return first !== second && reference >= Math.min(first, second) && reference <= Math.max(first, second)
 }
 
-interface ReferenceStepActions {
-  enter?: () => Promise<unknown>
-  prepare: () => Promise<unknown>
-  follow: () => Promise<unknown>
-  advance: () => void
-}
-export async function startReferenceStep({ enter, prepare, follow, advance }: ReferenceStepActions) {
-  await enter?.()
-  await prepare()
-  await follow()
-  advance()
-}
-
 interface DebugSwitchActions {
   run: (op: string, fields?: Record<string, unknown>) => Promise<unknown>
   started?: () => void
@@ -112,9 +98,7 @@ export function resumeCalibrationStep(state: DebugState | null, serialVerified =
   if (!serialVerified || !state) return 0
   if (!presetZero && !state.reference_ticks) return 1
   if (!guidedJointsReady(state)) return 2
-  const mount = state.imu_mount
-  if ((state.imu_calibration?.upright && !state.imu_calibration.complete) || state.imu_candidate || !mount || mount.length !== 4 || !mount.every(Number.isFinite) || Math.abs(mount.reduce((sum, x) => sum + x*x, 0) - 1) > 1e-6) return 3
-  return 4
+  return 3
 }
 
 export type ImuPose = 'upright' | 'forward' | 'left'
@@ -128,17 +112,13 @@ export async function levelSavedImu(run: CalibrationRun) {
 }
 
 export async function startZeroCalibration(run: CalibrationRun, state: DebugState | null) {
-  await startReferenceStep({
-    enter: state?.active ? undefined : () => run('enter'),
-    prepare: () => run('reference_prepare'),
-    follow: () => run('mode', { mode: 'follow' }),
-    advance: () => {},
-  })
+  if (!state?.active) await run('enter')
+  await run('zero_offsets_prepare')
 }
-export async function verifySerialStep(run: CalibrationRun, presetZero = false) {
+export async function verifySerialStep(run: CalibrationRun) {
   const state = await run('probe')
   if (!servoResponseCount(state)) throw Error('当前串口没有读到有效舵机，请检查连接')
-  return { state, step: resumeCalibrationStep(state, true, presetZero) }
+  return { state, step: 1 }
 }
 
 interface LimitMoveInput {
@@ -166,10 +146,10 @@ export function jointMotionProblem(state: Pick<DebugState, 'active' | 'joint_sta
   if (!state.active) return '请先开启调试模式'
   const joint = state.joint_states.find(joint => joint.id === id)
   if (joint?.mode === 'moving') return '请等待当前关节移动完成'
-  if (joint?.mode !== 'hold' && joint?.mode !== 'follow') return '请先让当前关节进入保持或跟随状态'
+  if (joint?.mode !== 'hold') return '请先让当前关节进入保持状态'
   const reading = state.readings.find(reading => reading.id === id)
   if (!fresh || !Number.isInteger(reading?.ticks) || reading?.error) return '请等待当前关节的新鲜有效读数'
-  if (reading?.torque !== true) return '请先让当前关节进入保持或跟随状态'
+  if (reading?.torque !== true) return '请先让当前关节进入保持状态'
   return null
 }
 

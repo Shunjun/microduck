@@ -238,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn entering_debug_does_not_prepare_midpoint_or_enable_follow() {
+    fn entering_debug_does_not_prepare_midpoint_or_enable_output() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("profile.json");
         let hub = Hub::new(path.clone(), true, true);
@@ -249,7 +249,7 @@ mod tests {
         assert_eq!(c.positions().unwrap()[0], 4080);
         assert!(!c.status.reference_prepared);
         assert!(
-            c.execute(&path, &mut io, Request::Mode { mode: Mode::Follow })
+            c.execute(&path, &mut io, Request::Mode { mode: Mode::Hold })
                 .is_err()
         );
         assert!(

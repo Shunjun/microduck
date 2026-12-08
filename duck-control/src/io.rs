@@ -122,10 +122,52 @@ pub trait RobotIo {
             "persistent servo calibration unsupported by this backend".into(),
         ))
     }
+    /// Hardware backends override this to read only the selected servo.
+    fn calibration_snapshot_joint(&mut self, id: u8) -> Result<crate::servo_calibration::Snapshot> {
+        let mut snapshot = self.calibration_snapshot()?;
+        snapshot.joints.retain(|j| j.id == id);
+        snapshot.validate()?;
+        Ok(snapshot)
+    }
+    /// Persist one identity-bound servo, restoring its prior powered/unpowered state.
+    fn calibration_apply_joint(
+        &mut self,
+        _snapshot: &crate::servo_calibration::Snapshot,
+    ) -> Result<()> {
+        Err(IoError::Calibration(
+            "single-servo persistence unsupported".into(),
+        ))
+    }
+    /// Replace one verified runtime mapping without writing any registers.
+    fn servo_configure_joint(&mut self, _joint: crate::servo_debug::JointSetting) -> Result<()> {
+        Err(IoError::Calibration(
+            "single-servo runtime mapping unsupported".into(),
+        ))
+    }
     /// Write and verify a complete identity-bound snapshot while unloaded.
     fn calibration_apply(&mut self, _snapshot: &crate::servo_calibration::Snapshot) -> Result<()> {
         Err(IoError::Calibration(
             "persistent servo calibration unsupported by this backend".into(),
+        ))
+    }
+
+    /// Change only volatile HD1910 angle limits while unloaded; preserve EEPROM and offsets.
+    fn calibration_apply_limits(
+        &mut self,
+        _snapshot: &crate::servo_calibration::Snapshot,
+    ) -> Result<()> {
+        Err(IoError::Calibration(
+            "volatile angle limits unsupported".into(),
+        ))
+    }
+
+    /// Apply volatile offsets, preserving each joint's current hold/off state.
+    fn calibration_apply_ram_offsets(
+        &mut self,
+        _snapshot: &crate::servo_calibration::Snapshot,
+    ) -> Result<()> {
+        Err(IoError::Calibration(
+            "RAM offset calibration unsupported".into(),
         ))
     }
 
@@ -140,6 +182,11 @@ pub trait RobotIo {
     }
     fn debug_set_imu_mount(&mut self, _mount: [f64; 4]) -> Result<()> {
         Err(IoError::Bus("body IMU mounting unsupported".into()))
+    }
+
+    /// Read-only register diagnostics through the existing bus owner.
+    fn servo_inspect(&mut self, _id: u8) -> Result<serde_json::Value> {
+        Err(IoError::Bus("servo register inspection unsupported".into()))
     }
 
     /// Raw commissioning access; the owner must suspend policy/safety writes first.
@@ -470,6 +517,45 @@ impl FakeIo {
 }
 
 impl RobotIo for FakeIo {
+    fn servo_configure_joint(&mut self, joint: crate::servo_debug::JointSetting) -> Result<()> {
+        joint.validate()?;
+        let i = self
+            .debug_device
+            .joints
+            .iter()
+            .position(|j| j.id == joint.id)
+            .ok_or_else(|| IoError::Calibration("unknown servo".into()))?;
+        self.debug_device.joints[i] = joint;
+        Ok(())
+    }
+    fn calibration_apply_joint(
+        &mut self,
+        snapshot: &crate::servo_calibration::Snapshot,
+    ) -> Result<()> {
+        snapshot.validate()?;
+        if snapshot.driver != self.servo_driver || snapshot.joints.len() != 1 {
+            return Err(IoError::Calibration("invalid single-servo snapshot".into()));
+        }
+        let r = &snapshot.joints[0];
+        let actual = self.calibration_snapshot_joint(r.id)?;
+        let got = &actual.joints[0];
+        if (got.model, &got.firmware, got.mode) != (r.model, &r.firmware, r.mode) {
+            return Err(IoError::Calibration("servo identity mismatch".into()));
+        }
+        if self.servo_driver == crate::servo_calibration::Driver::Feetech1910 {
+            self.calibration_apply_ram_offsets(snapshot)?;
+        }
+        let i = self
+            .debug_device
+            .joints
+            .iter()
+            .position(|j| j.id == r.id)
+            .unwrap();
+        self.persistent_limits[i] = (r.min, r.max);
+        self.debug_device.joints[i].min_ticks = Some(r.min);
+        self.debug_device.joints[i].max_ticks = Some(r.max);
+        Ok(())
+    }
     fn calibration_snapshot(&mut self) -> Result<crate::servo_calibration::Snapshot> {
         use crate::servo_calibration::{Driver, Registers, Snapshot};
         let (model, firmware, mode) = match self.servo_driver {
@@ -502,6 +588,62 @@ impl RobotIo for FakeIo {
                 .collect(),
         })
     }
+    fn calibration_apply_limits(
+        &mut self,
+        snapshot: &crate::servo_calibration::Snapshot,
+    ) -> Result<()> {
+        snapshot.validate()?;
+        if self.servo_driver != crate::servo_calibration::Driver::Feetech1910
+            || snapshot.driver != self.servo_driver
+            || self
+                .debug_device
+                .readings
+                .iter()
+                .any(|r| r.torque != Some(false))
+        {
+            return Err(IoError::Calibration(
+                "unload Feetech joints before changing volatile limits".into(),
+            ));
+        }
+        for (i, r) in snapshot.joints.iter().enumerate() {
+            if r.id != self.debug_device.joints[i].id {
+                return Err(IoError::Calibration("limit IDs/order mismatch".into()));
+            }
+            self.persistent_limits[i] = (r.min, r.max);
+        }
+        Ok(())
+    }
+
+    fn calibration_apply_ram_offsets(
+        &mut self,
+        snapshot: &crate::servo_calibration::Snapshot,
+    ) -> Result<()> {
+        snapshot.validate()?;
+        if snapshot.driver != self.servo_driver
+            || snapshot.driver != crate::servo_calibration::Driver::Feetech1910
+        {
+            return Err(IoError::Calibration("RAM offset driver mismatch".into()));
+        }
+        let before = self.debug_device.readings.clone();
+        let mut joints = self.debug_device.joints;
+        for r in &snapshot.joints {
+            let i = joints
+                .iter()
+                .position(|j| j.id == r.id)
+                .ok_or_else(|| IoError::Calibration("RAM offset ID mismatch".into()))?;
+            if !(-4095..=4095).contains(&r.offset) {
+                return Err(IoError::Calibration("RAM offset out of range".into()));
+            }
+            joints[i].offset_ticks = Some(r.offset);
+        }
+        self.debug_device
+            .execute(&crate::servo_debug::DeviceOp::Configure { joints })?;
+        for (r, old) in self.debug_device.readings.iter_mut().zip(before) {
+            r.torque = old.torque;
+        }
+        Ok(())
+    }
+
     fn calibration_apply(&mut self, snapshot: &crate::servo_calibration::Snapshot) -> Result<()> {
         snapshot.validate()?;
         if self

@@ -7,17 +7,17 @@
 - `studio/src/lib.rs`：嵌入网页资源、JSON 路由、请求大小与同源检查；`rpc.rs`：有超时和大小上限的本机 JSON-RPC 客户端。
 - `studio/frontend`：React/TypeScript 网页，五页面路由、配置与首次标定引导。使用实际 shadcn/ui 组件和 Tailwind；全局 CSS 仅维护共享主题及基础样式。WebGL 与媒体引擎负责网格姿态绘制及 WebRTC 信令，页面由 React 管理生命周期。
 - `studio/web-dist`：前端构建产物，由 Rust 嵌入；发布/开发打包先构建前端，设备无 Node 依赖。旧 DOM 页面不再提供 HTTP 路由。
-- `robotd/src/servo_debug.rs`：有界命令队列、执行回执、保持/柔顺/归位、稳定采样、EEPROM 提交和恢复日志。所有串口操作均在原控制线程执行。
+- `robotd/src/servo_debug.rs`：有界命令队列、执行回执、保持/指定位置、零位预览、EEPROM 提交和恢复日志。所有串口操作均在原控制线程执行。
 - `duck-control/src/servo_debug.rs`：受限操作与反馈结构、零位计算、静态 IMU 水平校正和显式模拟设备。
 - `duck-control/src/feetech1910/debug.rs`：复用现有 FT 传输，逐颗报告舵机异常；调试读数不依赖 IMU。调试启动后端拒绝普通运动接口。
 
 ## IPC 和控制状态
 
-协议版本 69 新增 `robot.servoDebug`，参数为含 `op` 的对象。操作：`status`、`enter`、`exit`、`scan`、`mode`（off/hold/follow + p）、`position`（id/ticks）、`gain`（id/p）、`torque`（id/on，网页提供卸力）、`settings`（原顺序 15 个关节）、`home`、`capture`、`save`、`units`（显式速度/电流单位）、`finish`（校验并结束装机）、`set_zero`（id/ticks，单关节硬件中位偏移持久化）、`imu_capture`（可选已确认安装 mount）、`imu_save`。参数在 robotd 用严格类型验证。
+协议版本 69 新增 `robot.servoDebug`，参数为含 `op` 的对象。操作：`status`、`enter`、`exit`、`scan`、`mode`（off/hold）、`position`（id/ticks）、`torque`（id/on，网页提供卸力）、`settings`（原顺序 15 个关节）、`home`、`capture`、`save`、`units`（显式速度/电流单位）、`finish`（校验并结束装机）、`set_zero`（id/ticks，单关节硬件中位偏移持久化）、`imu_capture`（可选已确认安装 mount）、`imu_save`。参数在 robotd 用严格类型验证。
 
-status 即时读取最近快照，其余命令进入容量 8 的队列。控制线程执行后才回应；过期或调用方已取消的命令不执行。请求等待 46 秒，内部队列期限 45 秒，Studio RPC 上限为 50 秒。目标移动的完成通过 moving 和反馈判断，不把“收到请求”报告成“舵机已到位”。
+status 即时读取最近快照，其余命令进入容量 8 的队列。控制线程执行后才回应；过期或调用方已取消的命令不执行。请求等待 46 秒，内部队列期限 45 秒，Studio RPC 上限为 50 秒。目标移动在容差内或两秒后切回保持状态；两秒只改变状态，不中止舵机运动或重写目标。
 
-进入后普通策略及意图不能控制舵机。固定/柔顺保持建立当前位置目标后再改变 P 和使能。退出明确卸力，正常策略须重新启用；正在关机收姿时不允许进入。一次断连或卸力失败不应继续追踪旧目标；卸力对仍可响应的设备尽力执行，并逐项报告无法确认的设备。
+进入后普通策略及意图不能控制舵机。固定保持建立当前位置目标后再改变 P 和使能。退出明确卸力，正常策略须重新启用；正在关机收姿时不允许进入。一次断连或卸力失败不应继续追踪旧目标；卸力对仍可响应的设备尽力执行，并逐项报告无法确认的设备。
 
 缺少或无效飞特标定时，普通 robotd 自动进入装机状态，保持原实例锁和唯一串口所有权，不创建正常运动输出。移除额外的 `--servo-debug` 开关。标定未完成、总线等待连接或正在重连时，配置和最近状态仍可查询；不可执行的调试请求明确报错，不让用户只能等待队列超时。网页初次连接检测 `calibration_required` 后进入引导：选择硬件/串口、只读检查、明确开始并保存标准姿态、确认方向与机械限位、独立身体 IMU 标定、核对必要单位、明确完成。进度以设备当前数据为准。
 
@@ -35,7 +35,7 @@ API 85 起，两类舵机共用初始化状态、调试请求和持久事务。A
 sudo robotctl debug status --json
 sudo robotctl debug enter --yes
 sudo robotctl debug scan --json
-sudo robotctl debug mode follow --yes
+sudo robotctl debug mode hold --yes
 sudo robotctl debug mode off --yes
 sudo robotctl debug exit --yes
 ```
@@ -48,31 +48,35 @@ API 86 同步上游的坐姿动作与合唱协议。Studio 注册模型时会传
 
 ## 标定
 
-首次装机向导按以下顺序进行，当前协议版本 87，robotd 与 Studio 必须同时更新：
+首次装机向导按以下顺序进行，当前协议版本 95，robotd 与 Studio 必须同时更新：
 
 1. **串口验证**：同一配置框内点击“保存并验证”，先保存硬件配置，等待端口重连后由 `probe`
    在控制线程只读验证实际舵机响应。成功只显示舵机数量，不展示第一步的关节读数表。
    需要重启的新驱动不验证旧总线，保存失败也不会继续探测。至少一颗有效应答即可进入下一步；
    不依赖普通控制的 bus ready 或 RL/IMU 就绪。串口/驱动变更会清除验证状态，验证过期需重试。
    第一屏可通过任一舵机确认串口，完整摆姿采集仍要求 15 颗全部在线。
-2. **标准零点**：明确开始新一轮 `reference_prepare` 时先卸力，读取当前坐标及偏移，
-   临时居中全部飞特关节并重置本轮证据。多圈处理与事务校验见 [飞特硬件](feetech-hardware.md)。
-   准备完成须验证全部当前位置接近 2048，失败不能启用跟随。中间结果写入独立检查点，不标记初始化完成。
-   打开零位页只显示“开始校准”；明确点击后才准备中位并进入低输出柔顺跟随；顶部提供真实调试模式开关及卸力/固定保持/柔顺跟随切换；P 在硬件配置页统一设置。
-   **保存标准零点与开始新标定不同**：`reference_capture` 采集稳定姿态后只暂存元数据，
-   保留当前模式、目标、扭矩及输出上限，不重新应用偏移，不短暂卸力再恢复。
-   姿态不稳或草稿保存失败只返回错误，不撤掉原支撑；真实总线/编码器故障仍由原保护流程处理。
-   XL330 使用同一调试后端；零位页保留但不可编辑，可直接下一步，膝盖固定偏移 −512、其他关节 0。两类舵机的方向和限位均可设置。
+2. **模型零位（API 93）**：打开页面不使能舵机。点击“开始零位调节”后，
+   `zero_offsets_prepare` 读取实际偏移并清理易失圈数，以当前位置建立固定基准，进入保持模式。
+   页面以紧凑列表提供小滑块及输入框；滑块拖动直接更新目标，输入框仅回车或点击确认后移动。
+   网页串行发送并合并同一关节的未发送目标，不积压过时位置；仅零位编辑允许替换自身的在途目标。
+   `zero_offset_preview {id,offset}` 以本次起点计算绝对目标，重复预览同一偏移不累加；
+   预览只写目标位置，不写偏移寄存器，不依赖尚未确认的方向及限位。调节期间禁止跟随和其他运动入口改写目标。
+   全部关节摆到模型全 0° 姿态后点击“保存零位”，`zero_offsets_save` 更新 RAM 偏移并验证，
+   保留各关节当前保持/卸力状态，将结果写入检查点。初始化完成前不永久写入 EEPROM；
+   退出会恢复原硬件参数，重新进入时可恢复已保存草稿，且不自动恢复运动。
+   未确认的编辑基准及已预览候选保存在检查点，刷新可继续；重新进入会话仍需显式开始，
+   才启用保持。P 沿用硬件页的全局正常 P，输出遵守调试 80% 和每关节更低上限。
+   XL330 的零位页保留但不可编辑，可直接下一步，膝盖固定偏移 −512、其他关节 0。
 3. **方向与限位**：按嘴部、头部、颈部、左腿顺序引导，右腿可镜像生成或单独修正。
    已保存方向优先，未设置时预填正向。标题下使用正向/反向分段选择器；右侧仅一个校准按钮。
    点击后记录当前起点，提示沿模型演示方向旋转；确认根据差值填入方向，不要求从标准零位起转。
    切换关节或其他操作退出采样。相机聚焦当前关节，并从对应一侧沿旋转轴观察；髋偏航从正前下方观察。
    限位按仿真关节角预填，单个“记录当前限位”按钮根据相对标准姿态的方向更新对应端点；
-   “重置限位”只恢复当前草稿的仿真预设。保存关节一并提交方向和范围，成功后自动切换下一项。
+   “重置限位”只恢复当前草稿的仿真预设。默认预填全部关节的方向与限位，无需逐颗操作；可在顶部选择关节修改，下一步统一暂存。
    左腿按各自标准位置生成右腿镜像，推导项明确标记，不当作右腿独立实测。
-   最终完成才将飞特偏移、两类舵机角度限位写入硬件；保存本关节仅更新本轮草稿。
+   初始化期间只更新 RAM 与草稿；最终完成统一永久写入偏移和限位。已初始化后的硬件调试按单关节保存，成功提交的关节不会在退出时撤销。
 4. **身体 IMU**：按整只鸭子的直立、前倾、左倾图示依次摆放，摆到示意姿态后点击校准。每次使用最新一帧新鲜原始四元数并保存重力方向；第三次自动计算并保存传感器到身体的安装方向。前倾定义前向、左倾交叉校验左右，不要求用户填写四元数。已有安装方向可直立调平并保存。重新采集较早姿态会清除后续结果，未完成时不能 Finish；错误采样不改变舵机输出。
-5. **检查并完成**：由驱动提供反馈单位，并校验完整标定；先卸力再重新打开普通控制，运动仍需另行启用。
+身体 IMU 页直接提供“完成标定”：由驱动提供反馈单位，并校验完整标定；先卸力再永久提交并重新打开普通控制，运动仍需另行启用。
 
 新一轮标定的中间结果保存在独立检查点，`commissioning_joint_calibrated` 和
 `commissioning_mirrored` 记录完成状态及推导来源。刷新及重启恢复已保存草稿，页面定位第一个未完成步骤。IMU 已保存而零位未完成时定位零位页。只读恢复不居中、不使能；显式 Enter 核对驱动/型号/固件/模式，再恢复已确认参考坐标，未确认临时中位不自动恢复。
@@ -163,36 +167,11 @@ mediad 始终优先使用自身明确的命令行节点覆盖。
 
 麦克风选择配置现有的听觉/抚摸检测采集工作线程；它不新增 WebRTC 音频、录音试听或测试音。
 
-## 柔顺跟随的输出限制
+## 调试保持的输出限制
 
-柔顺跟随仍使用位置控制，但启用前先卸力、读取每颗舵机 SRAM 48/49 的原始输出上限，
-再将其限制到 `min(原值, 用户选择值)`（默认 400），逐颗写入并回读确认；任一步失败均不继续启用。
-400/1000 表示驱动输出上限 40%，不是实测轴端力矩的 40%，不以 N·m 显示。
-不修改 EEPROM 16/17。网页显示各关节回读的输出上限；robotd 与 Studio 需同步升级至 API 77（新增 `load_raw` 及逐关节 `follow_soft`）。
-
-每颗关节独立判断：负载反馈绝对值至少 8%，且相对保持目标偏移至少 16 刻度（约 1.41°），
-连续两次有效采样满足后，将该关节上限降低为 `min(原值, 用户保持上限, 40)`，回读确认后
-以实测位置持续更新目标。保留扭矩使能，最多 4% 输出跟随，不是完全卸力。
-连续 500ms 角度范围不超过 2 刻度（约 0.18°）后，先在低上限下写入最新实测目标，再恢复保持上限。
-超过 200ms 的采样间隔会重置静止计时，不用旧位置拉回。负载缺失/无效时拒绝跟随，故障仍按原逻辑卸力。
-跟随采样目标周期为 20ms，其他调试读取为 100ms，实际周期还受总线读写和主循环调度影响。
-手动卸力的单关节跳过跟随，不会自动重新上力；显式位置/回零操作先退出柔顺状态再执行正常限位检查。
-退出跟随、切换保持、退出调试及控制异常时，先确认全部卸力，再恢复原来的逐关节输出上限。
-若无法确认卸力则不恢复更高上限，保留失败记录；恢复失败时不得启用新运动。
-仅柔顺跟随且没有执行显式运动时，飞特纯编码器状态 `0x02` 的首次异常保留当前输出和目标，
-暂停新目标写入并记录日志；异常读数不参与标定、推力确认或静止计时。
-恢复完整正常反馈后继续跟随，静止计时重新开始。连续 3 帧异常或自首次异常达到 200ms
-（以先到者为准）仍按故障卸力。等待期间拒绝修改/运动请求，但卸力和退出仍立即可用。
-其他错误、混合状态位、固定保持和显式运动不使用这一宽限。
-达到故障条件的异常会清除运动目标并切为卸力模式，不再仅停止写目标而留下原有保持命令。
-进程异常终止可能使低上限留在舵机 RAM 中，断电后按 EEPROM 最大输出重新初始化；
-此行为不可被当作已经确认卸力。程序测试不替代实机负载验证，限力跟随也不保证支撑整机重量。
-
-底层 `follow_limit` 接口仍支持会话内调整 0..1000 的输出上限并回读核验，但网页不再提供这项设置。
-调整时保留进入前的逐关节原始上限快照；正在柔顺跟随的关节仍被限制到最多 4%，
-提高会话保持上限不会使它提前恢复更高输出。原有上限低于 8% 时可能达不到负载触发阈值，阈值不会自动降低。
-设为 0 会明确卸力，
-不依赖舵机对零值上限的解释；重新开启跟随前需选择大于零的上限。此设置不写入 EEPROM。
+固定保持先卸力并读取当前目标，使用全局正常 P，按每关节原始上限与调试上限 800 的较小值使能。
+800/1000 表示驱动输出上限 80%，不是实测轴端扭矩。退出调试先确认卸力，再恢复逐关节原始上限。
+柔顺跟随、软跟踪及 `follow_limit` 已在 API 94 删除；持续高负载保护见本文末尾。
 
 ## 偶发舵机故障的诊断日志
 
@@ -232,7 +211,7 @@ API 87 新增 `imu_pose_capture {pose: upright|forward|left}` 和 `imu_calibrati
 
 “暂存本关节”只保存当前临时坐标下的方向、轴零点与限位，不卸力、不修改偏移、不改变保持或跟随目标。新限位不使已保持的关节自动移动回区间。完成时才将草稿归中到 2048 并统一持久写入；重启可恢复尚未归中的本轮检查点。
 
-限位输入旁的“移动到此”通过 `move_to_limit {id,ticks,min_ticks,max_ticks}` 明确触发单关节运动，不保存或标记关节完成。要求已采集标准姿态、保持/跟随已启用、新鲜健康回读，以及当前值/目标在协议单圈范围 0～4095 内，不重复按机械限位区间拦截。每颗舵机实例拥有明确的 Off/Hold/Follow/Moving 控制状态及自己的目标/进度。主动运动只接管对应实例，其余舵机继续各自的固定或跟随；可同时向不同舵机下发目标。直接下发最终目标，由舵机自身位置闭环执行；回读只监测进展与到位，到位容差为 24 个编码器刻度（约 2.1°），完成后该实例以当前位置恢复先前的保持/跟随。四秒无进展或超过总时限会停止并卸力。对某颗关节卸力只取消它自己的目标；全部卸力、退出或严重总线故障取消全部目标。内部 `CommissioningPosition` 保留型号、模式、偏移就绪及硬件范围保护，不复用被动跟随的目标状态。robotd、Studio 与客户端随 API 88 一并升级。
+限位输入旁的“移动到此”通过 `move_to_limit {id,ticks,min_ticks,max_ticks}` 明确触发单关节运动，不保存或标记关节完成。要求已采集标准姿态、保持已启用、新鲜健康回读，以及当前值/目标在协议单圈范围 0～4095 内，不重复按机械限位区间拦截。每颗舵机实例拥有明确的 Off/Hold/Moving 控制状态及自己的目标/进度。主动运动只接管对应实例，其余舵机继续各自的固定；可同时向不同舵机下发目标。直接下发最终目标，由舵机自身位置闭环执行；回读只监测进展与到位，到位容差为 24 个编码器刻度（约 2.1°），完成后该实例以当前位置恢复先前的保持。持续负载绝对值超过 60% 达四秒或超过总时限会停止并卸力。对某颗关节卸力只取消它自己的目标；全部卸力、退出或严重总线故障取消全部目标。内部 `CommissioningPosition` 保留型号、模式、偏移就绪及硬件范围保护，不复用被动跟随的目标状态。robotd、Studio 与客户端随 API 88 一并升级。
 
 全局 `mode` 保留批量调试操作上下文，不代表各舵机的实际模式。`Controller` 统一持有并调度舵机实例、串行访问共享总线；控制状态和目标存于各实例，不使用全局当前运动舵机索引。`joint_states` 是从实例生成的只读快照：每项包含 `id`、`mode`（off/hold/follow/moving）和 `target_ticks`。`joint_mode {id,mode,p?}` 单独设置该舵机的卸力/固定/跟随；顶部模式按钮批量设置。网页列表和限位预览按目标关节状态判断可用性，不能用全局 `moving` 禁用其他关节。单独微调零位涉及整条总线的配置应用，仍须全部卸力；不因新增并行运动放宽该前提。
 
@@ -246,7 +225,7 @@ API 87 新增 `imu_pose_capture {pose: upright|forward|left}` 和 `imu_calibrati
 
 ### 仅依赖零位的归零（API 90）
 
-顶部“回到 0 位”使用 `return_zero`，优先取已建立的模型轴零位，否则使用明确以全 0° 采集的参考读数；旧版标准站姿读数不能直接当零位。它不依赖方向和软件机械限位，仍要求调试已开启、目标和当前位置位于单圈寄存器范围、健康新鲜反馈及保持/跟随已启用。目标进入各自舵机的 Moving 实例，直接下发，不开启额外力矩、不改偏移或舵机硬件限位；到位容差为 24 刻度。标准站姿按钮独立保留。
+顶部“回到 0 位”使用 `return_zero`，优先取已建立的模型轴零位，否则使用明确以全 0° 采集的参考读数；旧版标准站姿读数不能直接当零位。它不依赖方向和软件机械限位，仍要求调试已开启、目标和当前位置位于单圈寄存器范围、健康新鲜反馈及保持已启用。目标进入各自舵机的 Moving 实例，直接下发，不开启额外力矩、不改偏移或舵机硬件限位；到位容差为 24 刻度。标准站姿按钮独立保留。
 
 鸭嘴预览的正向转轴已反转，正角度代表张嘴；这是可视化轴定义，不自动改动 34 号舵机的安装方向标定。
 
@@ -289,9 +268,9 @@ XL330 保留既有 +1 界面基准，本次没有推定或修改其现有安装�
 
 显式移动不对目标或反馈重复执行软件机械限位检查，也不因惯性过冲越过软件端点报错卸力。
 限位配置在写入寄存器前仍校验数值与顺序，运动反馈及目标的单圈协议范围检查保留；
-到位容差为 24 刻度，停滞判定为连续 4 秒未取得至少 2 刻度进展；整体超时预算至少覆盖该停滞窗口。
+到位容差为 24 刻度；四秒位置停滞检查已删除，改为持续负载保护，整体运动预算独立保留。
 
-柔顺模式的保持与显式移动恢复上限默认为 400/1000；手推触发后仍为 40/1000，不随保持上限提高。到位容差为 24 编码器刻度。
+调试模式的固定保持、柔顺保持与显式移动上限默认为 800/1000；手推触发后仍为 40/1000，不随保持上限提高。到位容差为 24 编码器刻度。
 
 单关节模式切换右侧提供“回到 0 位”，只提交该 ID 的零位位置；可以使用已采集的全零参考，不要求先完成方向或限位标定，不自动使能卸力关节。关节列表将最小、最大位置合为限位范围，前往目标和运行模式集中在末尾，扭矩状态与模式操作同行。向导安全限位两项并排，按钮统一为“移动到此”。
 
@@ -319,15 +298,85 @@ XL330 保留既有 +1 界面基准，本次没有推定或修改其现有安装�
 The hardware settings form, including the initialization guide, owns the two global
 values `policy.gain` and `safety.gain_limp`. Feetech defaults are 6 and 2; explicit saved
 values are retained. Debug has no separate gain or per-joint gain editor: hold and explicit
-moves use the normal value, follow uses the limp value. Normal HD1910 control also uses
+moves use the normal value. Normal HD1910 control also uses
 these two values rather than deriving additional gains for standing, skills or recovery.
 Completely unloading switches torque off. XL330 keeps its existing normal-control gain
 ratios and its driver-specific gain range.
 
 Each joint's output ceiling is separately editable as 0–100%. This is a runtime register,
-not measured shaft torque and not a P value. Follow may temporarily lower it, but cannot
-raise it above the chosen ceiling. Leaving follow or debug restores the chosen ceiling;
+not measured shaft torque and not a P value. Debug hold uses the smaller of this ceiling
+and the debug cap. Leaving debug restores the chosen ceiling;
 a servo power cycle restores its EEPROM preset. No output-limit EEPROM changes are made.
 The status reports both the chosen `output_ceiling` and the currently applied readback.
 Debug mode requests no longer accept a P argument; `robotctl debug mode` uses the same
 configuration as Studio. This wire change requires IPC API 92 components to ship together.
+
+### 偏移预览的 CLI 入口（API 93）
+
+与网页共享同一个 Controller，不直接打开串口：
+
+```sh
+robotctl debug enter --yes
+robotctl debug zero-prepare --yes
+robotctl debug zero-preview --id 34 --offset -120 --yes
+robotctl debug zero-save --yes
+```
+
+偏移值单位为编码器刻度；例子中的 −120 仅表示参数格式，实际值应使用本机编辑基准。
+`zero-save` 将候选偏移应用到 RAM，并保存主控暂存文件；保留各关节的保持／卸力状态，不写 EEPROM。只有完成标定时才统一永久写入偏移和限位。旧 `reference_prepare/reference_capture` 保留独立的手动采集语义，不能在偏移编辑期间混用。
+
+
+### 调试模式简化与连续负载保护（API 94）
+
+调试后端、CLI 和 Studio 只提供 off/hold；每关节实例状态为 off/hold/moving。
+删除柔顺跟随状态机、自动软跟踪、follow_limit 请求和 FollowPosition 底层操作。
+调试保持及指定目标使用全局正常 P；正常策略的卸力 P 仍由普通运行逻辑使用。
+`debug_output_limit` 是调试输出上限，替代旧跟随字段；robotd、robotctl 与 Studio 需同时更新。
+
+指定目标不再依据四秒没有位置进展退出。调试回读为每颗有输出的舵机独立计时：
+反馈负载绝对值严格大于 60% 且连续四秒，触发整机卸力并取消目标。
+低于或等于 60%、卸力、无效读数或超过 300ms 的采样间隔会重置对应计时。
+记录触发 ID 和回读；不会把输出上限当成实际负载。硬件故障处理保留；到达目标 24 刻度容差内或移动状态持续两秒后切回 Hold。两秒到期只改变状态并保留原目标，不额外写位置、P 或扭矩，不报错或卸力。
+
+Studio 的调试请求串行排队，不再使用全局 busy 禁用其他按钮或淡出整块页面。
+滑块只保留同一关节最新的未发送目标；输入框仍须回车或确认按钮后才提交。
+零位列表展开状态独立于读数新鲜度，读数暂时失效保留页面与输入，不卸载列表或模型。
+不显示移动中提示，内部运动状态继续供调度及数据校验使用。
+
+
+## Current commissioning lifecycle (RAM until Finish)
+
+This lifecycle supersedes earlier descriptions of independent zero EEPROM commits.
+
+| Event | Servo RAM | Host checkpoint | EEPROM |
+| --- | --- | --- | --- |
+| Open page / read status | Read only | Restore progress on first load | Unchanged |
+| Enter debug | Unload; apply confirmed checkpoint offsets; open HD1910 limits to 0..4095 | Retained | Unchanged |
+| Start zero adjustment | Hold the freshly measured pose; rebuild editor anchors | Reset direction/limit progress when starting a new zero | Unchanged |
+| Adjust slider / confirm input | Send explicit position in the current frame | Store candidate edits | Unchanged |
+| Stage zero | Apply absolute offsets in RAM, preserving each joint's hold/off state and refreshing its goal in the new frame | Store confirmed offsets and reference 2048 | Unchanged |
+| Return Zero | Move explicitly to 2048 using the applied RAM offset | Unchanged | Unchanged |
+| Stage direction / limits | No angle-limit writes while debug remains active | Save each joint, including mirrored peers | Unchanged |
+| Exit incomplete setup | Unload; restore the pre-session RAM registers | Retain confirmed progress | Unchanged |
+| Re-enter / restart | Restore confirmed checkpoint offsets only on explicit Enter; never automatically enable torque | Resume saved steps | Unchanged |
+| Finish | Unload, write and read back the complete calibration | Retire checkpoint after successful verification | Persist offsets and limits together |
+
+RAM offset application pauses only the joint whose coordinate changes, installs a fresh
+holding goal in the new frame, then restores that joint's previous torque state; other
+joints retain support. Failures unload and leave a recoverable volatile transaction.
+Persistent and volatile transaction flags are separate: an interrupted RAM operation must
+never invoke EEPROM rollback. A confirmed checkpoint remains the source of truth after
+an incomplete Exit, even though RAM is restored while debug is inactive.
+
+The first page load may restore the first unfinished step. Manual Next only advances one
+page, preserving saved values. XL330 skips adjustable zero offsets and retains its own
+fixed-zero behavior; HD1910-specific volatile offset/limit operations do not run on XL330.
+
+正常控制处于 `Bringup::Limp` 时不写目标位置、P 或输出上限；退出调试、关闭控制或重新启动后，仅明确 init/enable 才恢复位置输出，防止 HD1910 写目标重新使能力矩。
+
+
+### 第三步默认方向与限位（2026-12-08）
+
+零位编辑沿用现有实现。第三步一次展示全部舵机，不再逐个采样方向、逐个确认：未设置的安装方向默认“正向”（对应驱动的 RL 标准编码器方向，飞特为 -1），限位预填仿真角度；已经确认的方向和限位重新进入时保留。每个卡片分为舵机信息与调整控制，包含零位偏移、零位刻度、当前位置、模型角度、P/电压/温度/负载，以及方向、限位、目标滑块/确认输入、保持/卸力、回零和输出上限。删除向导下方重复的关节读数表。
+
+点击“下一步”先验证全部草稿，再通过现有 joint_calibration 逐项暂存本轮需要变更的设置，不要求用户逐颗操作，不发送运动、不改零位、不写 EEPROM。限位输入中的半成品仍显示，仅保存时报告无效草稿。滑块串行发送并合并每颗舵机尚未发送的旧目标；同一舵机仅能更新自身的限位预览运动，不能抢占普通目标、全局回位或零位编辑运动。两秒状态回 Hold、持续负载保护均保留。

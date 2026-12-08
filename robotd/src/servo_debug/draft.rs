@@ -111,7 +111,7 @@ impl Controller {
         path: &Path,
         io: &mut duck_control::safety::Safety<T>,
     ) -> Result<(), String> {
-        if self.draft.is_none() {
+        if self.draft.is_none() && !transaction::pending(path) {
             return Ok(());
         }
         self.stop_all();
@@ -147,10 +147,25 @@ impl Controller {
         }
         if self.draft.is_none() && had_transaction {
             let snapshot = io.calibration_snapshot().map_err(|e| e.to_string())?;
-            let doc = crate::hardware::hydrate_document(calibration_document(path)?, &snapshot)
-                .map_err(|e| e.to_string())?;
-            let joints =
-                serde_json::from_value(doc["joints"].clone()).map_err(|e| e.to_string())?;
+            let document = calibration_document(path)?;
+            let joints = if document["servo_calibration_storage"] == "device-v1" {
+                let doc = crate::hardware::hydrate_document(document, &snapshot)
+                    .map_err(|e| e.to_string())?;
+                serde_json::from_value(doc["joints"].clone()).map_err(|e| e.to_string())?
+            } else {
+                //Compatible: legacy maintenance/fake profiles do not carry device-v1 identity metadata.
+                std::array::from_fn(|i| {
+                    let r = &snapshot.joints[i];
+                    JointSetting {
+                        id: r.id,
+                        zero_ticks: Some(2048),
+                        offset_ticks: Some(r.offset),
+                        direction: self.status.settings[i].direction.or(Some(1)),
+                        min_ticks: Some(r.min),
+                        max_ticks: Some(r.max),
+                    }
+                })
+            };
             self.device(io, DeviceOp::Configure { joints })?;
             self.status.settings = joints;
         }
@@ -181,6 +196,35 @@ mod tests {
         FakeIo,
         safety::{Safety, SafetyConfig},
     };
+    #[test]
+    fn maintenance_shutdown_restores_limits_even_without_a_commissioning_draft() {
+        use duck_control::RobotIo;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.json");
+        let mut fake = FakeIo::new();
+        let mut original = fake.calibration_snapshot().unwrap();
+        for j in &mut original.joints {
+            j.min = 1900;
+            j.max = 2400;
+        }
+        fake.calibration_apply(&original).unwrap();
+        let mut io = Safety::new(fake, SafetyConfig::default());
+        let hub = Hub::new(path.clone(), true, false);
+        let mut c = Controller::new(&hub);
+        c.execute(&path, &mut io, Request::Enter).unwrap();
+        assert!(c.draft.is_none());
+        assert!(transaction::pending(&path));
+        assert!(
+            io.calibration_snapshot()
+                .unwrap()
+                .joints
+                .iter()
+                .all(|j| (j.min, j.max) == (0, 4095))
+        );
+        c.restore_before_release(&path, &mut io).unwrap();
+        assert_eq!(io.calibration_snapshot().unwrap(), original);
+        assert!(!transaction::pending(&path));
+    }
     #[test]
     fn saved_reference_survives_restart_without_automatically_enabling_or_repreparing() {
         let dir = tempfile::tempdir().unwrap();
@@ -392,7 +436,7 @@ mod tests {
         c.execute(&path, &mut io, Request::Enter).unwrap();
         c.execute(&path, &mut io, Request::ReferencePrepare)
             .unwrap();
-        c.execute(&path, &mut io, Request::Mode { mode: Mode::Follow })
+        c.execute(&path, &mut io, Request::Mode { mode: Mode::Hold })
             .unwrap();
         c.device(&mut io, DeviceOp::Read).unwrap();
         let reference = c.positions().unwrap();
@@ -419,7 +463,7 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(c.status.mode, Mode::Follow);
+            assert_eq!(c.status.mode, Mode::Hold);
             assert_eq!(c.status.settings.map(|j| j.offset_ticks), offsets);
             assert!(
                 io.servo_debug(&DeviceOp::Read)

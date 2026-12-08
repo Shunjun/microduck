@@ -133,11 +133,6 @@ pub enum DeviceOp {
         id: u8,
         ticks: i32,
     },
-    /// Commissioning-only hold target derived from the latest measured pose, never a UI move.
-    FollowPosition {
-        id: u8,
-        ticks: i32,
-    },
     /// Internal explicit commissioning move in the live 0..4095 frame.
     /// The commissioning controller validates staged draft bounds before dispatch.
     CommissioningPosition {
@@ -307,9 +302,7 @@ impl SimDevice {
                 }
                 self.joints = *joints;
             }
-            DeviceOp::Position { id, ticks }
-            | DeviceOp::FollowPosition { id, ticks }
-            | DeviceOp::CommissioningPosition { id, ticks } => {
+            DeviceOp::Position { id, ticks } | DeviceOp::CommissioningPosition { id, ticks } => {
                 let i = self
                     .joints
                     .iter()
@@ -318,10 +311,6 @@ impl SimDevice {
                 if matches!(op, DeviceOp::CommissioningPosition { .. }) {
                     if !(0..=4095).contains(ticks) {
                         return Err(error("commissioning position outside live frame 0..4095"));
-                    }
-                } else if matches!(op, DeviceOp::FollowPosition { .. }) {
-                    if !valid_position(*ticks) {
-                        return Err(error("position outside signed register range"));
                     }
                 } else {
                     self.joints[i].checked_target(*ticks)?;

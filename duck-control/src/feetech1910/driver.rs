@@ -95,6 +95,78 @@ impl<B: RegisterBus> RobotIo for FeetechIo<B> {
         let ids: Vec<_> = self.config.joints.iter().map(|joint| joint.id).collect();
         super::calibration::snapshot(&mut self.bus.bus, &ids)
     }
+    fn calibration_snapshot_joint(&mut self, id: u8) -> Result<crate::servo_calibration::Snapshot> {
+        if !self.config.joints.iter().any(|j| j.id == id) {
+            return Err(fail("unknown servo"));
+        }
+        super::calibration::snapshot(&mut self.bus.bus, &[id])
+    }
+    fn calibration_apply_joint(
+        &mut self,
+        snapshot: &crate::servo_calibration::Snapshot,
+    ) -> Result<()> {
+        if snapshot.joints.len() != 1
+            || !self
+                .config
+                .joints
+                .iter()
+                .any(|j| j.id == snapshot.joints[0].id)
+        {
+            return Err(fail("invalid selected-servo snapshot"));
+        }
+        super::calibration::apply_debug_joint(&mut self.bus.bus, snapshot)
+    }
+    fn servo_configure_joint(&mut self, joint: crate::servo_debug::JointSetting) -> Result<()> {
+        joint.validate()?;
+        let i = self
+            .config
+            .joints
+            .iter()
+            .position(|j| j.id == joint.id)
+            .ok_or_else(|| fail("unknown servo"))?;
+        let j = &mut self.config.joints[i];
+        j.zero_ticks = joint.zero_ticks.ok_or_else(|| fail("missing zero"))?;
+        j.direction = joint.direction.ok_or_else(|| fail("missing direction"))?;
+        j.min_ticks = joint.min_ticks.ok_or_else(|| fail("missing minimum"))?;
+        j.max_ticks = joint.max_ticks.ok_or_else(|| fail("missing maximum"))?;
+        j.offset_ticks = joint.offset_ticks;
+        self.offsets_required[i] = joint.offset_ticks.is_some();
+        Ok(())
+    }
+    fn calibration_apply_limits(
+        &mut self,
+        snapshot: &crate::servo_calibration::Snapshot,
+    ) -> Result<()> {
+        super::calibration::apply_limits(&mut self.bus.bus, snapshot)
+    }
+    fn calibration_apply_ram_offsets(
+        &mut self,
+        snapshot: &crate::servo_calibration::Snapshot,
+    ) -> Result<()> {
+        if snapshot
+            .joints
+            .iter()
+            .any(|r| !self.config.joints.iter().any(|j| j.id == r.id))
+        {
+            return Err(fail("unknown RAM offset ID"));
+        }
+        let was_ready = self.offsets_ready;
+        self.offsets_ready = false;
+        super::calibration::apply_ram_offsets(&mut self.bus.bus, snapshot)?;
+        for r in &snapshot.joints {
+            let i = self
+                .config
+                .joints
+                .iter()
+                .position(|j| j.id == r.id)
+                .unwrap();
+            self.config.joints[i].offset_ticks = Some(r.offset);
+            self.offsets_required[i] = true;
+        }
+        self.offsets_ready = was_ready || snapshot.joints.len() == NUM_JOINTS;
+        Ok(())
+    }
+
     fn calibration_apply(&mut self, snapshot: &crate::servo_calibration::Snapshot) -> Result<()> {
         self.offsets_ready = false;
         self.offsets_required = [true; NUM_JOINTS];
@@ -118,6 +190,10 @@ impl<B: RegisterBus> RobotIo for FeetechIo<B> {
         self.bus.set_imu_mount(mount)?;
         self.config.imu_mount = mount;
         Ok(())
+    }
+
+    fn servo_inspect(&mut self, id: u8) -> Result<serde_json::Value> {
+        super::debug::inspect(&mut self.bus.bus, id)
     }
 
     fn servo_debug(

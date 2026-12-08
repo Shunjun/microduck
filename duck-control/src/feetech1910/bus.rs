@@ -239,13 +239,9 @@ impl<B: RegisterBus> FeetechBus<B> {
         })
     }
     pub fn read(&mut self) -> Result<Feedback> {
-        let result = self.read_checked();
-        if result.is_err() {
-            self.imu.invalidate();
-        }
-        result
-    }
-    fn read_checked(&mut self) -> Result<Feedback> {
+        // A transport drop rejects this frame without discarding convergence from
+        // recent valid IMU samples. ImuV1 still expires readiness after 100 ms,
+        // and invalid fusion data or a sensor recovery requires a new warm-up.
         let mut ids = self.ids.clone();
         //Compatible: firmware-1.0.0 must reply after every physical servo.
         ids.push(IMU_ID);
@@ -257,8 +253,16 @@ impl<B: RegisterBus> FeetechBus<B> {
             .iter()
             .map(|raw| ServoFeedback::parse(raw))
             .collect::<Result<Vec<_>>>()?;
-        let diagnostics = ImuDiagnostics::parse(&self.bus.read(IMU_ID, 90, 96)?)?;
+        let raw_diagnostics = self.bus.read(IMU_ID, 90, 96)?;
+        let diagnostics = match ImuDiagnostics::parse(&raw_diagnostics) {
+            Ok(diagnostics) => diagnostics,
+            Err(error) => {
+                self.imu.invalidate();
+                return Err(error);
+            }
+        };
         if !diagnostics.fresh() {
+            self.imu.invalidate();
             return Err(fail("IMU diagnostic reports expired gyro/quaternion"));
         }
         if self

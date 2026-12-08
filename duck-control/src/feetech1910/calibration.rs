@@ -70,10 +70,107 @@ pub fn snapshot<B: RegisterBus>(bus: &mut B, ids: &[u8]) -> Result<Snapshot> {
     Ok(snapshot)
 }
 
+/// Volatile limit changes only: lock=1 keeps EEPROM unchanged; no offset/goal/torque writes.
+pub fn apply_limits<B: RegisterBus>(bus: &mut B, target: &Snapshot) -> Result<()> {
+    target.validate()?;
+    if target.driver != Driver::Feetech1910 {
+        return Err(error("wrong limit driver"));
+    }
+    let ids: Vec<_> = target.joints.iter().map(|j| j.id).collect();
+    let before = snapshot(bus, &ids)?;
+    for (got, want) in before.joints.iter().zip(&target.joints) {
+        if got.id != want.id
+            || got.model != 7946
+            || got.firmware != [3, 46]
+            || got.mode != 4
+            || !got.locked
+            || read(bus, got.id, 40, 1)? != [0]
+        {
+            return Err(error(
+                "volatile limits require verified, locked, unloaded HD1910 joints",
+            ));
+        }
+    }
+    for (got, want) in before.joints.iter().zip(&target.joints) {
+        if (got.min, got.max) == (want.min, want.max) {
+            continue;
+        }
+        // Keep every intermediate interval valid, including narrowing during rollback.
+        write(bus, want.id, 9, &0u16.to_le_bytes())?;
+        write(bus, want.id, 11, &(want.max as u16).to_le_bytes())?;
+        write(bus, want.id, 9, &(want.min as u16).to_le_bytes())?;
+    }
+    let mut expected = before;
+    for (got, want) in expected.joints.iter_mut().zip(&target.joints) {
+        got.min = want.min;
+        got.max = want.max;
+    }
+    if snapshot(bus, &ids)? != expected {
+        return Err(error("volatile angle limit verification failed"));
+    }
+    Ok(())
+}
+
+/// Apply absolute RAM offsets one joint at a time, preserving prior hold/off states.
+/// EEPROM stays locked. Every changed joint gets a fresh goal in the new coordinate frame.
+pub fn apply_ram_offsets<B: RegisterBus>(bus: &mut B, target: &Snapshot) -> Result<()> {
+    target.validate()?;
+    if target.driver != Driver::Feetech1910 {
+        return Err(error("wrong RAM offset driver"));
+    }
+    let ids: Vec<_> = target.joints.iter().map(|j| j.id).collect();
+    let before = snapshot(bus, &ids)?;
+    let mut torque = Vec::new();
+    for (got, want) in before.joints.iter().zip(&target.joints) {
+        if got.id != want.id
+            || got.model != 7946
+            || got.firmware != [3, 46]
+            || got.mode != 4
+            || !got.locked
+            || (want.model, &want.firmware, want.mode) != (got.model, &got.firmware, got.mode)
+            || !(-4095..=4095).contains(&want.offset)
+        {
+            return Err(error("unverified RAM offset identity, lock or value"));
+        }
+        let value = read(bus, got.id, 40, 1)?;
+        if value[0] > 1 {
+            return Err(error("unverified torque state"));
+        }
+        torque.push(value[0]);
+    }
+    let result = (|| {
+        for ((got, want), on) in before.joints.iter().zip(&target.joints).zip(torque) {
+            if got.offset == want.offset {
+                continue;
+            }
+            super::offset::apply(bus, &[(want.id, want.offset)])?;
+            if on == 1 {
+                bus.sync_write(&[want.id], 40, &[vec![1]])?;
+                verify(bus, want.id, 40, &[1])?;
+            }
+        }
+        let mut expected = before;
+        for (got, want) in expected.joints.iter_mut().zip(&target.joints) {
+            got.offset = want.offset;
+        }
+        if snapshot(bus, &ids)? != expected {
+            return Err(error("RAM offset readback mismatch"));
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        super::offset::unload_identified(bus, &ids);
+    }
+    result
+}
+
 /// Force-write all three calibration fields while persistently unlocked, then lock.
 /// The same operation restores an identity-bound recovery snapshot. Output stays zero.
 /// This does not reset turns or refresh goals; motion requires a separate preparation.
 pub fn apply<B: RegisterBus>(bus: &mut B, target: &Snapshot) -> Result<()> {
+    apply_fields(bus, target)
+}
+fn apply_fields<B: RegisterBus>(bus: &mut B, target: &Snapshot) -> Result<()> {
     if target.driver != Driver::Feetech1910 {
         return Err(error("wrong calibration driver"));
     }
@@ -170,6 +267,46 @@ pub fn apply<B: RegisterBus>(bus: &mut B, target: &Snapshot) -> Result<()> {
     Ok(())
 }
 
+/// Persist only one servo and restore its previous hold/off state. Other IDs are never accessed.
+pub fn apply_debug_joint<B: RegisterBus>(bus: &mut B, target: &Snapshot) -> Result<()> {
+    target.validate()?;
+    if target.joints.len() != 1 {
+        return Err(error("selected-servo snapshot must contain one ID"));
+    }
+    let id = target.joints[0].id;
+    let before = snapshot(bus, &[id])?;
+    let on = read(bus, id, 40, 1)?[0];
+    let cap = read(bus, id, 48, 2)?;
+    let goal = read(bus, id, 42, 2)?;
+    let raw = u16::from_le_bytes([goal[0], goal[1]]);
+    let old_goal = i32::from(raw & 0x7fff) * if raw & 0x8000 != 0 { -1 } else { 1 };
+    let new_goal = old_goal + before.joints[0].offset - target.joints[0].offset;
+    if on > 1
+        || u16::from_le_bytes([cap[0], cap[1]]) > 1000
+        || on == 1 && !(0..=4095).contains(&new_goal)
+    {
+        return Err(error("invalid selected-servo hold state"));
+    }
+    apply(bus, target)?;
+    // Debug limits stay open until the session exits, even after a persistent save.
+    let mut open = target.clone();
+    open.joints[0].min = 0;
+    open.joints[0].max = 4095;
+    apply_limits(bus, &open)?;
+    write(bus, id, 48, &cap)?;
+    if on == 1 {
+        bus.sync_write(
+            &[id],
+            42,
+            &[super::feedback::encode_position(new_goal)?
+                .to_le_bytes()
+                .to_vec()],
+        )?;
+        write(bus, id, 40, &[1])?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +383,25 @@ mod tests {
         s
     }
     #[test]
+    fn selected_persistent_save_accesses_only_its_id_and_restores_hold() {
+        let mut b = Bus::new();
+        b.memory.remove(&21);
+        b.memory.get_mut(&20).unwrap()[42..44].copy_from_slice(&2048u16.to_le_bytes());
+        let mut target = snapshot(&mut b, &[20]).unwrap();
+        target.joints[0].offset = 20;
+        target.joints[0].min = 1800;
+        target.joints[0].max = 2300;
+        apply_debug_joint(&mut b, &target).unwrap();
+        assert!(b.writes.iter().all(|(id, _, _)| *id == 20));
+        assert_eq!(b.memory[&20][40], 1);
+        assert_eq!(&b.memory[&20][48..50], &1000u16.to_le_bytes());
+        assert_eq!(&b.memory[&20][42..44], &2028u16.to_le_bytes());
+        assert_eq!(b.persisted[&(20, 9)], 1800u16.to_le_bytes());
+        assert_eq!(b.persisted[&(20, 11)], 2300u16.to_le_bytes());
+        assert_eq!(b.memory[&20][55], 1);
+        assert_eq!(&b.memory[&20][9..11], &0u16.to_le_bytes());
+    }
+    #[test]
     fn snapshot_reads_identity_and_registers_without_writes() {
         let mut b = Bus::new();
         let s = snapshot(&mut b, &[20, 21]).unwrap();
@@ -254,6 +410,55 @@ mod tests {
         assert_eq!(s.joints[0].model, 7946);
         assert_eq!(s.joints[0].max, 4095);
         assert!(s.joints[0].locked);
+        assert!(b.writes.is_empty());
+    }
+    #[test]
+    fn ram_offsets_preserve_support_and_never_unlock_or_persist() {
+        let mut b = Bus::new();
+        let original = snapshot(&mut b, &[20, 21]).unwrap();
+        let mut target = original.clone();
+        target.joints[0].offset = 100;
+        apply_ram_offsets(&mut b, &target).unwrap();
+        assert_eq!(snapshot(&mut b, &[20, 21]).unwrap(), target);
+        assert!(b.persisted.is_empty());
+        assert!(!b.writes.iter().any(|(_, a, d)| *a == 55 && d == &vec![0]));
+        assert!(!b.writes.iter().any(|(_, a, _)| [9, 11].contains(a)));
+        assert!(
+            b.memory
+                .values()
+                .all(|m| m[40] == 1 && m[48..50] == 1000u16.to_le_bytes())
+        );
+        assert!(
+            !b.writes.iter().any(|(id, a, _)| *id == 21 && *a == 40),
+            "unchanged joint must keep supporting the body"
+        );
+        b.fail = Some((21, 31));
+        target.joints[1].offset = 200;
+        assert!(apply_ram_offsets(&mut b, &target).is_err());
+        assert!(b.memory.values().all(|m| m[40] == 0));
+        assert!(b.persisted.is_empty());
+    }
+    #[test]
+    fn volatile_limits_never_write_eeprom_offsets_or_motion_registers() {
+        let mut b = Bus::new();
+        for bytes in b.memory.values_mut() {
+            bytes[40] = 0;
+        }
+        let original = snapshot(&mut b, &[20, 21]).unwrap();
+        let mut narrowed = original.clone();
+        for j in &mut narrowed.joints {
+            j.min = 1991;
+            j.max = 2389;
+        }
+        apply_limits(&mut b, &narrowed).unwrap();
+        assert_eq!(snapshot(&mut b, &[20, 21]).unwrap(), narrowed);
+        apply_limits(&mut b, &original).unwrap();
+        assert_eq!(snapshot(&mut b, &[20, 21]).unwrap(), original);
+        assert!(b.persisted.is_empty());
+        assert!(b.writes.iter().all(|(_, addr, _)| [9, 11].contains(addr)));
+        b.writes.clear();
+        b.memory.get_mut(&21).unwrap()[40] = 1;
+        assert!(apply_limits(&mut b, &narrowed).is_err());
         assert!(b.writes.is_empty());
     }
     #[test]

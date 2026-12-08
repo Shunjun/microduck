@@ -16,21 +16,23 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::oneshot;
+mod adjustment;
 pub(crate) mod checkpoint;
 mod commanded;
 mod commissioning;
 mod draft;
 mod encoder_fault;
-mod follow;
 pub(crate) mod hardware_zero;
 mod imu_flow;
 mod joint_control;
+mod overload;
+mod zero_offsets;
 pub use joint_control::JointState;
-use joint_control::{JointControl, JointRuntime, ResumeMode};
+use joint_control::{JointControl, JointRuntime};
 pub(crate) mod transaction;
 
-// Output drive ceiling, not 40% of a measured shaft torque. SRAM only.
-const FOLLOW_OUTPUT_LIMIT: u16 = 400;
+// Debug holding/movement drive ceiling, not measured shaft torque. SRAM only.
+const DEBUG_OUTPUT_LIMIT: u16 = 800;
 type Reply = Result<Status, String>;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -54,19 +56,34 @@ pub enum Request {
     Exit,
     Scan,
     Probe,
+    Inspect {
+        id: u8,
+    },
     SimulatePosition {
         id: u8,
         ticks: i32,
     },
+    ZeroOffsetsPrepare,
+    ZeroOffsetPreview {
+        id: u8,
+        offset: i32,
+    },
+    ZeroOffsetsSave,
     ReferencePrepare,
     ReferenceCapture,
     ZeroReferenceCapture,
-    FollowLimit {
-        limit: u16,
-    },
     OutputLimit {
         id: u8,
         limit: u16,
+    },
+    JointAdjustment {
+        id: u8,
+        offset: Option<i32>,
+        expected_offset: Option<i32>,
+        direction: i8,
+        min_ticks: i32,
+        max_ticks: i32,
+        output_limit: Option<u16>,
     },
     JointCalibration {
         id: u8,
@@ -108,6 +125,9 @@ pub enum Request {
     },
     Home,
     ReturnZero,
+    JointReturnZero {
+        id: u8,
+    },
     Capture,
     Save,
 }
@@ -116,13 +136,13 @@ pub enum Request {
 pub enum Mode {
     Off,
     Hold,
-    Follow,
 }
 #[derive(Clone, Serialize)]
 pub struct Status {
     pub calibration_temporary: bool,
     pub calibration_checkpoint: bool,
     pub reference_prepared: bool,
+    pub zero_offset_editor: Option<[zero_offsets::Joint; NUM_JOINTS]>,
     pub calibration_required: bool,
     pub calibration_error: Option<String>,
     pub speed_rad_s_per_unit: Option<f64>,
@@ -136,8 +156,7 @@ pub struct Status {
     pub simulated: bool,
     pub mode: Mode,
     pub p: u16,
-    pub follow_output_limit: u16,
-    pub follow_soft: [bool; NUM_JOINTS],
+    pub debug_output_limit: u16,
     pub joint_states: [JointState; NUM_JOINTS],
     pub reference_ticks: Option<[i32; NUM_JOINTS]>,
     pub joint_calibrated: [bool; NUM_JOINTS],
@@ -146,6 +165,7 @@ pub struct Status {
     pub reference: [f64; NUM_JOINTS],
     pub settings: [JointSetting; NUM_JOINTS],
     pub readings: Vec<JointReading>,
+    pub registers: Option<Value>,
     pub candidate: Option<[JointSetting; NUM_JOINTS]>,
     pub sampled_ms: u64,
     pub error: Option<String>,
@@ -213,6 +233,10 @@ impl Status {
             calibration_temporary: saved_progress.is_some(),
             calibration_checkpoint: saved_progress.is_some(),
             reference_prepared: false,
+            zero_offset_editor: serde_json::from_value(
+                document["commissioning_zero_offset_editor"].clone(),
+            )
+            .ok(),
             calibration_required: bootstrap,
             calibration_error,
             speed_rad_s_per_unit: document["speed_rad_s_per_unit"].as_f64(),
@@ -226,8 +250,7 @@ impl Status {
             simulated,
             mode: Mode::Off,
             p: 6,
-            follow_output_limit: FOLLOW_OUTPUT_LIMIT,
-            follow_soft: [false; NUM_JOINTS],
+            debug_output_limit: DEBUG_OUTPUT_LIMIT,
             joint_states: std::array::from_fn(|i| JointControl::Off.summary(JOINT_IDS[i])),
             reference_ticks: serde_json::from_value(
                 document["commissioning_reference_ticks"].clone(),
@@ -249,6 +272,7 @@ impl Status {
             .unwrap_or(DEFAULT_POSITION),
             settings,
             readings: vec![],
+            registers: None,
             candidate: None,
             sampled_ms: 0,
             error: None,
@@ -371,7 +395,6 @@ fn reference_target(setting: JointSetting, angle: f64) -> Result<f64, String> {
 }
 pub struct Controller {
     normal_p: u16,
-    limp_p: u16,
     may_hold: bool,
     status: Status,
     started: Instant,
@@ -380,6 +403,7 @@ pub struct Controller {
     imu_samples: VecDeque<(Instant, duck_control::servo_debug::ImuReading)>,
     joints: [JointRuntime; NUM_JOINTS],
     encoder_fault: encoder_fault::Guard,
+    overload: overload::Guard,
     draft: Option<draft::Draft>,
     saved_settings: Option<[JointSetting; NUM_JOINTS]>,
 }
@@ -387,7 +411,6 @@ impl Controller {
     pub fn new(hub: &Hub) -> Self {
         Self {
             normal_p: 6,
-            limp_p: 2,
             may_hold: false,
             status: Status::from_profile(
                 &hub.path,
@@ -400,22 +423,16 @@ impl Controller {
             imu_samples: VecDeque::new(),
             joints: std::array::from_fn(|i| JointRuntime::new(JOINT_IDS[i])),
             encoder_fault: encoder_fault::Guard::default(),
+            overload: overload::Guard::default(),
             draft: None,
             saved_settings: None,
         }
     }
-    pub fn configure_gains(&mut self, normal: u16, limp: u16) {
+    pub fn configure_gains(&mut self, normal: u16, _limp: u16) {
         self.normal_p = normal;
-        self.limp_p = limp;
         self.status.p = normal;
     }
-    fn mode_gain(&self, mode: Mode) -> u16 {
-        if mode == Mode::Follow {
-            self.limp_p
-        } else {
-            self.normal_p
-        }
-    }
+
     pub fn may_hold(&self) -> bool {
         self.may_hold
     }
@@ -430,14 +447,12 @@ impl Controller {
             DeviceOp::Torque { on: true, .. }
                 | DeviceOp::Position { .. }
                 | DeviceOp::CommissioningPosition { .. }
-                | DeviceOp::FollowPosition { .. }
         ) {
             self.may_hold = true;
         }
         // Diagnostic only: distinguish an attempted host goal from an acknowledged bus write.
-        if let DeviceOp::Position { id, ticks }
-        | DeviceOp::FollowPosition { id, ticks }
-        | DeviceOp::CommissioningPosition { id, ticks } = &op
+        if let DeviceOp::Position { id, ticks } | DeviceOp::CommissioningPosition { id, ticks } =
+            &op
         {
             let previous_target = JOINT_IDS
                 .iter()
@@ -457,9 +472,8 @@ impl Controller {
                 "Debug bus operation failed");
             e.to_string()
         })?;
-        if let DeviceOp::Position { id, ticks }
-        | DeviceOp::FollowPosition { id, ticks }
-        | DeviceOp::CommissioningPosition { id, ticks } = &op
+        if let DeviceOp::Position { id, ticks } | DeviceOp::CommissioningPosition { id, ticks } =
+            &op
         {
             tracing::debug!(target: "servo_debug_diagnostic", id, requested_ticks = ticks,
                 "Goal write sent; servo acceptance requires feedback");
@@ -478,6 +492,9 @@ impl Controller {
             _ => {}
         }
         if let DeviceOp::Torque { id, on } = op {
+            if !on {
+                self.overload.unloaded(id);
+            }
             // The adapter verifies torque register readback before returning.
             // Preserve the position timestamp; only this verified field changes.
             for reading in &mut self.status.readings {
@@ -534,6 +551,11 @@ impl Controller {
             self.sync_joint_status();
             self.status.sampled_ms = self.started.elapsed().as_millis() as u64;
             self.last_read = Some(Instant::now());
+            if self.status.active
+                && let Err(reason) = self.overload.observe(&self.status.readings, Instant::now())
+            {
+                return Err(self.motion_failed(io, reason));
+            }
             // A sustained alarm may already have unloaded and reset the grace
             // tracker. Clear its stale UI warning only on a complete healthy frame.
             if self.status.readings.len() == NUM_JOINTS
@@ -554,17 +576,21 @@ impl Controller {
             {
                 self.status.error = None;
             }
-            let overcurrent = self.status.readings.iter().any(|reading| {
+            // Both transient alarm types enter grace on their first bad frame,
+            // irrespective of whether a joint is holding or moving.
+            let alarm = self.status.readings.iter().any(|reading| {
                 reading.error.as_deref().is_some_and(|e| {
-                    e == "hardware status 8"
-                        || e == format!(
-                            "bus transaction failed: device {}: status 0x08",
-                            reading.id
-                        )
-                        || e == format!("device {}: status 0x08", reading.id)
+                    [2u8, 8].iter().any(|status| {
+                        e == format!("hardware status {status}")
+                            || e == format!(
+                                "bus transaction failed: device {}: status 0x{status:02x}",
+                                reading.id
+                            )
+                            || e == format!("device {}: status 0x{status:02x}", reading.id)
+                    })
                 })
             });
-            if self.only_passive_follow() || self.encoder_fault.pending() || overcurrent {
+            if self.encoder_fault.pending() || alarm {
                 let pending = self.encoder_fault.pending();
                 if self
                     .encoder_fault
@@ -577,11 +603,6 @@ impl Controller {
                     }
                     self.status.error = Some(encoder_fault::WARNING.into());
                     self.samples.clear();
-                    for joint in &mut self.joints {
-                        if let JointControl::Follow(state) = &mut joint.control {
-                            state.interrupt();
-                        }
-                    }
                     return Ok(());
                 }
                 if pending {
@@ -613,8 +634,7 @@ impl Controller {
     ) -> String {
         tracing::warn!(target: "servo_debug_diagnostic", error = %reason,
             mode = ?self.status.mode, p = self.status.p,
-            follow_output_limit = self.status.follow_output_limit,
-            soft_states = ?self.status.follow_soft,
+            debug_output_limit = self.status.debug_output_limit,
             may_hold = self.may_hold, moving = self.status.moving,
             joint_states = ?self.status.joint_states,
             feedback_age_ms = ?self.last_read.map(|t| t.elapsed().as_millis() as u64),
@@ -633,6 +653,25 @@ impl Controller {
             Ok(_) => reason,
             Err(e) => format!("{reason}; unloading or limit restoration unconfirmed: {e}"),
         }
+    }
+    fn position(&self, id: u8) -> Result<i32, String> {
+        if self
+            .last_read
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(1))
+        {
+            return Err(format!("servo {id}: feedback is stale"));
+        }
+        let r = self
+            .status
+            .readings
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or_else(|| format!("servo {id}: missing feedback"))?;
+        if let Some(error) = &r.error {
+            return Err(format!("servo {id}: {error}"));
+        }
+        r.ticks
+            .ok_or_else(|| format!("servo {id}: missing position"))
     }
     fn positions(&self) -> Result<[i32; NUM_JOINTS], String> {
         if self
@@ -676,20 +715,38 @@ impl Controller {
             && Instant::now() < pending.until
         {
             let finish = matches!(pending.request, Request::Finish);
-            let preserves_support = matches!(
-                pending.request,
-                Request::ReferenceCapture
-                    | Request::ZeroReferenceCapture
-                    | Request::ImuPoseCapture { .. }
-                    | Request::ImuCapture { .. }
-                    | Request::ImuSave
-                    | Request::JointCalibration { .. }
-                    | Request::JointMode { .. }
-                    | Request::OutputLimit { .. }
-                    | Request::Position { .. }
-                    | Request::MoveToLimit { .. }
-                    | Request::ReturnZero
-            );
+            let preserves_support = (self.status.zero_offset_editor.is_some()
+                && matches!(
+                    pending.request,
+                    Request::ReferencePrepare
+                        | Request::ReferenceCapture
+                        | Request::ZeroReferenceCapture
+                        | Request::Capture
+                        | Request::Save
+                        | Request::Settings { .. }
+                        | Request::SetZero { .. }
+                        | Request::Home
+                        | Request::Finish
+                ))
+                || matches!(
+                    pending.request,
+                    Request::Inspect { .. }
+                        | Request::ZeroOffsetPreview { .. }
+                        | Request::ZeroOffsetsSave
+                        | Request::ReferenceCapture
+                        | Request::ZeroReferenceCapture
+                        | Request::ImuPoseCapture { .. }
+                        | Request::ImuCapture { .. }
+                        | Request::ImuSave
+                        | Request::JointCalibration { .. }
+                        | Request::JointAdjustment { .. }
+                        | Request::JointMode { .. }
+                        | Request::OutputLimit { .. }
+                        | Request::Position { .. }
+                        | Request::MoveToLimit { .. }
+                        | Request::ReturnZero
+                        | Request::JointReturnZero { .. }
+                );
             let persist = matches!(
                 pending.request,
                 Request::Save
@@ -700,8 +757,23 @@ impl Controller {
                     | Request::ReferenceCapture
                     | Request::ZeroReferenceCapture
                     | Request::JointCalibration { .. }
+                    | Request::JointAdjustment { .. }
             );
-            let paused = (expired || self.encoder_fault.pending())
+            let selected = match &pending.request {
+                Request::JointAdjustment { id, .. }
+                | Request::JointCalibration { id, .. }
+                | Request::JointMode { id, .. }
+                | Request::OutputLimit { id, .. }
+                | Request::Position { id, .. }
+                | Request::MoveToLimit { id, .. }
+                | Request::JointReturnZero { id }
+                | Request::ZeroOffsetPreview { id, .. }
+                | Request::Inspect { id } => Some(*id),
+                Request::Torque { id, .. } => *id,
+                _ => None,
+            };
+            let selected_healthy = selected.is_some_and(|id| self.position(id).is_ok());
+            let paused = (expired || self.encoder_fault.pending() && !selected_healthy)
                 && !matches!(
                     pending.request,
                     Request::Status
@@ -768,19 +840,7 @@ impl Controller {
         }
         if self.status.active
             && self.last_read.is_none_or(|t| {
-                t.elapsed()
-                    >= Duration::from_millis(
-                        if self.any_moving()
-                            || self
-                                .joints
-                                .iter()
-                                .any(|j| matches!(j.control, JointControl::Follow(_)))
-                        {
-                            20
-                        } else {
-                            100
-                        },
-                    )
+                t.elapsed() >= Duration::from_millis(if self.any_moving() { 20 } else { 100 })
             })
         {
             let result = (|| {
@@ -820,8 +880,22 @@ impl Controller {
                     }
                 }
 
-                let measured = self.positions()?;
-                self.samples.push_back((Instant::now(), measured));
+                for joint in &self.joints {
+                    if !matches!(joint.control, JointControl::Off) {
+                        self.position(joint.id)?;
+                    }
+                }
+                if let Ok(measured) = self.positions() {
+                    self.samples.push_back((Instant::now(), measured));
+                }
+                let measured = std::array::from_fn(|i| {
+                    self.status
+                        .readings
+                        .iter()
+                        .find(|r| r.id == JOINT_IDS[i])
+                        .and_then(|r| r.ticks)
+                        .unwrap_or(0)
+                });
                 while self
                     .samples
                     .front()
@@ -830,8 +904,7 @@ impl Controller {
                     self.samples.pop_front();
                 }
                 // Each subset advances on the same fresh frame. An explicit movement
-                // never pauses followers or targets belonging to other joints.
-                self.follow_tick(io, &measured, Instant::now())?;
+                // does not change targets belonging to other joints.
                 self.command_tick(io, &measured)?;
                 self.sync_joint_status();
                 Ok::<(), String>(())
@@ -964,10 +1037,19 @@ impl Controller {
                     joints: self.status.settings,
                 },
             )?;
+            // Entry is shared by first setup, resumed commissioning and normal maintenance.
+            // Read the original registers into the recovery journal before opening RAM limits.
+            if io.calibration_snapshot().map_err(|e| e.to_string())?.driver
+                == duck_control::servo_calibration::Driver::Feetech1910
+            {
+                transaction::begin(path, io)?;
+                transaction::open_debug_limits(path, io)?;
+            }
             self.status.active = true;
             self.status.mode = Mode::Off;
             self.stop_all();
             self.samples.clear();
+            self.device(io, DeviceOp::Read)?;
             return Ok(());
         }
         if transaction::recovery_required(path)
@@ -975,6 +1057,7 @@ impl Controller {
                 r,
                 Request::Status
                     | Request::Probe
+                    | Request::Inspect { .. }
                     | Request::Exit
                     | Request::Finish
                     | Request::Torque { on: false, .. }
@@ -992,6 +1075,11 @@ impl Controller {
                 "servo calibration transaction requires recovery; exit debug or retry Finish"
                     .into(),
             );
+        }
+        if let Request::Inspect { id } = r {
+            self.status.registers = None;
+            self.status.registers = Some(io.servo_inspect(id).map_err(|e| e.to_string())?);
+            return Ok(());
         }
         if matches!(r, Request::Probe) {
             return self.device(io, DeviceOp::Read);
@@ -1013,6 +1101,30 @@ impl Controller {
         {
             return Err("XL330 uses fixed zero; skip zero calibration".into());
         }
+        if self.status.zero_offset_editor.is_some()
+            && matches!(
+                r,
+                Request::ReferencePrepare
+                    | Request::ReferenceCapture
+                    | Request::ZeroReferenceCapture
+                    | Request::SetZero { .. }
+                    | Request::Capture
+                    | Request::Save
+                    | Request::JointCalibration { .. }
+                    | Request::JointAdjustment { .. }
+                    | Request::Settings { .. }
+                    | Request::Position { .. }
+                    | Request::MoveToLimit { .. }
+                    | Request::Home
+                    | Request::ReturnZero
+                    | Request::JointReturnZero { .. }
+                    | Request::Finish
+            )
+        {
+            return Err(
+                "save zero offsets before direction calibration or other motion commands".into(),
+            );
+        }
         match r {
             Request::ImuPoseCapture { pose } => self.capture_imu_pose(path, io, pose)?,
             Request::SimulatePosition { id, ticks } => {
@@ -1027,6 +1139,29 @@ impl Controller {
             Request::ReferencePrepare => self.prepare_reference(path, io)?,
             Request::ReferenceCapture => self.capture_reference(path, io, DEFAULT_POSITION)?,
             Request::ZeroReferenceCapture => self.capture_reference(path, io, [0.; NUM_JOINTS])?,
+            Request::JointAdjustment {
+                id,
+                offset,
+                expected_offset,
+                direction,
+                min_ticks,
+                max_ticks,
+                output_limit,
+            } => {
+                self.adjust_joint(
+                    path,
+                    io,
+                    adjustment::Setting {
+                        id,
+                        offset,
+                        expected_offset,
+                        direction,
+                        min_ticks,
+                        max_ticks,
+                        output_limit,
+                    },
+                )?;
+            }
             Request::JointCalibration {
                 id,
                 direction,
@@ -1052,8 +1187,7 @@ impl Controller {
                     },
                 )?;
             }
-            Request::FollowLimit { limit } => self.set_follow_limit(io, limit)?,
-            Request::Probe => unreachable!(),
+            Request::Probe | Request::Inspect { .. } => unreachable!(),
             Request::Units {
                 speed_rad_s_per_unit,
                 current_ma_per_unit,
@@ -1256,18 +1390,15 @@ impl Controller {
                 self.stop_all();
             }
             Request::Mode { mode } => {
-                let p = self.mode_gain(mode);
+                let p = self.normal_p;
                 if mode != Mode::Off
                     && self.status.calibration_required
                     && self.status.reference_ticks.is_none()
                     && !self.status.reference_prepared
                 {
-                    return Err("click Start Calibration before enabling hold or follow".into());
+                    return Err("click Start Calibration before enabling hold".into());
                 }
 
-                if mode == Mode::Follow && self.status.follow_output_limit == 0 {
-                    return Err("set follow output above zero before enabling follow".into());
-                }
                 if mode == Mode::Off {
                     self.stop_all();
                     self.device(
@@ -1294,7 +1425,6 @@ impl Controller {
                 self.device(io, DeviceOp::Read)?;
                 let pose = self.positions()?;
                 if mode != Mode::Off {
-                    let initial_follow = self.status.calibration_required && mode == Mode::Follow;
                     for (j, &t) in self.status.settings.iter().zip(&pose) {
                         if !(0..=4095).contains(&t) {
                             return Err("joint position outside single-turn range".into());
@@ -1303,12 +1433,8 @@ impl Controller {
                             j.checked_target(t).map_err(|e| e.to_string())?;
                         }
                     }
-                    if mode == Mode::Follow {
-                        for reading in &self.status.readings {
-                            reading
-                                .load_percent()
-                                .map_err(|e| format!("servo {}: {e}", reading.id))?;
-                        }
+
+                    {
                         // Snapshot every ceiling before any change; never raise an existing lower cap.
                         let original: Vec<u16> = JOINT_IDS
                             .iter()
@@ -1321,7 +1447,7 @@ impl Controller {
                                     .filter(|limit| *limit <= 1000)
                                     .ok_or_else(|| {
                                         format!(
-                                            "servo {id}: output limit unavailable; follow refused"
+                                            "servo {id}: output limit unavailable; debug hold refused"
                                         )
                                     })
                             })
@@ -1332,7 +1458,7 @@ impl Controller {
                                 io,
                                 DeviceOp::OutputLimit {
                                     id: JOINT_IDS[i],
-                                    limit: limit.min(self.status.follow_output_limit),
+                                    limit: limit.min(self.status.debug_output_limit),
                                 },
                             )?;
                         }
@@ -1343,12 +1469,7 @@ impl Controller {
                     for (i, &ticks) in pose.iter().enumerate() {
                         self.device(
                             io,
-                            if initial_follow {
-                                DeviceOp::FollowPosition {
-                                    id: JOINT_IDS[i],
-                                    ticks,
-                                }
-                            } else if self.status.calibration_required {
+                            if self.status.calibration_required {
                                 DeviceOp::CommissioningPosition {
                                     id: JOINT_IDS[i],
                                     ticks,
@@ -1364,11 +1485,7 @@ impl Controller {
                     self.device(io, DeviceOp::Gain { id: None, p })?;
                     self.device(io, DeviceOp::Torque { id: None, on: true })?;
                     for (joint, target) in self.joints.iter_mut().zip(pose) {
-                        joint.control = if mode == Mode::Follow {
-                            JointControl::Follow(follow::Follow::new(target))
-                        } else {
-                            JointControl::Hold { target }
-                        };
+                        joint.control = JointControl::Hold { target };
                     }
                     self.sync_joint_status();
                 } else {
@@ -1387,8 +1504,7 @@ impl Controller {
             Request::Torque { id, on } => {
                 if on {
                     return Err(
-                        "use hold/follow to establish measured targets before enabling torque"
-                            .into(),
+                        "use hold to establish measured targets before enabling torque".into(),
                     );
                 }
                 if let Some(id) = id {
@@ -1405,7 +1521,15 @@ impl Controller {
                     self.status.mode = Mode::Off;
                 }
             }
-            Request::OutputLimit { id, limit } => self.set_output_ceiling(io, id, limit)?,
+            Request::OutputLimit { id, limit } => {
+                transaction::remember_output_limit(path, id, limit)?;
+                self.set_output_ceiling(io, id, limit)?;
+            }
+            Request::ZeroOffsetsPrepare => self.prepare_zero_offsets(path, io)?,
+            Request::ZeroOffsetPreview { id, offset } => {
+                self.preview_zero_offset(path, io, id, offset)?
+            }
+            Request::ZeroOffsetsSave => self.save_zero_offsets(path, io)?,
             Request::Position { id, ticks } => self.begin_command(io, id, ticks, None)?,
             Request::MoveToLimit {
                 id,
@@ -1415,56 +1539,11 @@ impl Controller {
             } => {
                 self.begin_command(io, id, ticks, Some([min_ticks, max_ticks]))?;
             }
-            Request::ReturnZero => {
-                if self.any_moving() {
-                    return Err("wait for active joint movements before returning to zero".into());
-                }
-                let measured = self.positions()?;
-                let captured_zero = self
-                    .status
-                    .reference_ticks
-                    .filter(|_| self.status.reference.iter().all(|angle| angle.abs() < 1e-9));
-                let mut goals = [0; NUM_JOINTS];
-                for (i, goal) in goals.iter_mut().enumerate() {
-                    if matches!(self.joints[i].control, JointControl::Off) {
-                        return Err(
-                            "enable all joints' hold/follow before returning to zero".into()
-                        );
-                    }
-                    *goal = self.status.settings[i]
-                        .zero_ticks
-                        .or_else(|| captured_zero.map(|ticks| ticks[i]))
-                        .ok_or_else(|| {
-                            format!("servo {}: capture the all-zero pose first", JOINT_IDS[i])
-                        })?;
-                    if !(0..=4095).contains(&measured[i]) || !(0..=4095).contains(goal) {
-                        return Err(format!(
-                            "servo {}: zero return outside single-turn range",
-                            JOINT_IDS[i]
-                        ));
-                    }
-                    if self
-                        .status
-                        .readings
-                        .iter()
-                        .find(|r| r.id == JOINT_IDS[i])
-                        .and_then(|r| r.torque)
-                        != Some(true)
-                    {
-                        return Err(format!(
-                            "servo {}: enable hold/follow before returning to zero",
-                            JOINT_IDS[i]
-                        ));
-                    }
-                }
-                for (i, goal) in goals.into_iter().enumerate() {
-                    self.begin_zero_command(io, JOINT_IDS[i], goal)?;
-                }
-                self.samples.clear();
-            }
+            Request::ReturnZero => self.return_zero(io, None)?,
+            Request::JointReturnZero { id } => self.return_zero(io, Some(id))?,
             Request::Home => {
                 if self.all_off() {
-                    return Err("enable hold/follow before returning to zero".into());
+                    return Err("enable hold before returning to zero".into());
                 }
                 if self.any_moving() {
                     return Err(
@@ -2010,7 +2089,7 @@ mod workflow_tests {
         assert!(c.execute(&h.path, &mut io, Request::Home).is_err());
         c.execute(&h.path, &mut io, Request::Enter).unwrap();
         assert_eq!(c.status.mode, Mode::Off);
-        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Follow })
+        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Hold })
             .unwrap();
         c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Off })
             .unwrap();
@@ -2034,17 +2113,17 @@ mod workflow_tests {
         assert_eq!(c.status.mode, Mode::Off);
     }
     #[test]
-    fn follow_limits_output_and_restores_it_after_unload() {
+    fn hold_limits_output_and_restores_it_after_unload() {
         let (_d, h, mut c, mut io) = setup();
         c.execute(&h.path, &mut io, Request::Enter).unwrap();
-        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Follow })
+        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Hold })
             .unwrap();
         c.device(&mut io, DeviceOp::Read).unwrap();
         assert!(
             c.status
                 .readings
                 .iter()
-                .all(|r| r.output_limit == Some(FOLLOW_OUTPUT_LIMIT))
+                .all(|r| r.output_limit == Some(DEBUG_OUTPUT_LIMIT))
         );
         c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Off })
             .unwrap();
@@ -2059,18 +2138,19 @@ mod workflow_tests {
     }
 
     #[test]
-    fn follow_preserves_a_lower_existing_ceiling() {
+    fn hold_preserves_a_lower_existing_ceiling() {
         let (_d, h, mut c, mut io) = setup();
         c.execute(&h.path, &mut io, Request::Enter).unwrap();
-        c.device(
+        c.execute(
+            &h.path,
             &mut io,
-            DeviceOp::OutputLimit {
+            Request::OutputLimit {
                 id: JOINT_IDS[0],
                 limit: 100,
             },
         )
         .unwrap();
-        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Follow })
+        c.execute(&h.path, &mut io, Request::Mode { mode: Mode::Hold })
             .unwrap();
         c.device(&mut io, DeviceOp::Read).unwrap();
         assert_eq!(c.status.readings[0].output_limit, Some(100));
@@ -2086,7 +2166,7 @@ mod workflow_tests {
         let h = Hub::new(dir.path().join("profile.json"), true, false);
         let mut c = Controller::new(&h);
         c.status.active = true;
-        c.status.mode = Mode::Follow;
+        c.status.mode = Mode::Hold;
         c.test_targets([2048.; NUM_JOINTS]);
         c.may_hold = true;
         for joint in &mut c.joints {
@@ -2095,7 +2175,7 @@ mod workflow_tests {
         let mut fake = FakeIo::new();
         for r in &mut fake.debug_device.readings {
             r.torque = Some(true);
-            r.output_limit = Some(FOLLOW_OUTPUT_LIMIT);
+            r.output_limit = Some(DEBUG_OUTPUT_LIMIT);
         }
         fake.debug_device.readings[7].error = Some("hardware status 4".into());
         let mut io = Safety::new(fake, SafetyConfig::default());
@@ -2245,10 +2325,19 @@ mod transition_tests {
         fail_limit: bool,
     }
     impl RobotIo for Trace {
+        fn calibration_snapshot(&mut self) -> Result<duck_control::servo_calibration::Snapshot> {
+            self.fake.calibration_snapshot()
+        }
+        fn calibration_apply_limits(
+            &mut self,
+            snapshot: &duck_control::servo_calibration::Snapshot,
+        ) -> Result<()> {
+            self.fake.calibration_apply_limits(snapshot)
+        }
         fn servo_debug(&mut self, op: &DeviceOp) -> Result<Vec<JointReading>> {
             self.log.push(op.clone());
             if self.fail_limit
-                && matches!(op, DeviceOp::OutputLimit { id, limit: FOLLOW_OUTPUT_LIMIT } if *id == JOINT_IDS[3])
+                && matches!(op, DeviceOp::OutputLimit { id, limit: DEBUG_OUTPUT_LIMIT } if *id == JOINT_IDS[3])
             {
                 return Err(duck_control::servo_debug::error("limit readback mismatch"));
             }
@@ -2293,7 +2382,7 @@ mod transition_tests {
         c.execute(&h.path, &mut io, Request::Enter).unwrap();
         let (reply, receive) = oneshot::channel();
         h.queue.lock().unwrap().push_back(Pending {
-            request: Request::Mode { mode: Mode::Follow },
+            request: Request::Mode { mode: Mode::Hold },
             reply,
             until: Instant::now() + Duration::from_secs(8),
         });
@@ -2325,7 +2414,7 @@ mod transition_tests {
         let h = Hub::new(dir.path().join("profile.json"), true, false);
         let mut c = Controller::new(&h);
         c.status.active = true;
-        c.status.mode = Mode::Follow;
+        c.status.mode = Mode::Hold;
         c.may_hold = true;
         for joint in &mut c.joints {
             joint.original_output_limit = Some(1000);
@@ -2333,7 +2422,7 @@ mod transition_tests {
         let mut fake = FakeIo::new();
         for r in &mut fake.debug_device.readings {
             r.torque = Some(true);
-            r.output_limit = Some(FOLLOW_OUTPUT_LIMIT);
+            r.output_limit = Some(DEBUG_OUTPUT_LIMIT);
         }
         let mut io = Safety::new(
             Trace {
@@ -2359,7 +2448,7 @@ mod transition_tests {
             c.status
                 .readings
                 .iter()
-                .all(|r| r.output_limit == Some(FOLLOW_OUTPUT_LIMIT))
+                .all(|r| r.output_limit == Some(DEBUG_OUTPUT_LIMIT))
         );
     }
     #[test]
@@ -2451,7 +2540,7 @@ mod transition_tests {
             let h = Hub::new(dir.path().join("profile.json"), true, false);
             let mut c = Controller::new(&h);
             c.status.active = true;
-            c.status.mode = Mode::Follow;
+            c.status.mode = Mode::Hold;
             c.test_targets([2500.; NUM_JOINTS]);
             let mut io = Safety::new(
                 Trace {

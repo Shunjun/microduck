@@ -59,7 +59,7 @@ async function start(extra = []) {
     catch { connection.destroy(); return false; }
   }, 'fake IPC socket never appeared');
   socket.on('data', data);
-  await call('hello', { api_version: 90, client: 'studio-commissioning-test' });
+  await call('hello', { api_version: 94, client: 'studio-commissioning-test' });
 }
 function ctl(args) {
   const r = spawnSync(fileURLToPath(new URL('../../target/debug/robotctl', import.meta.url)), ['--robot-socket', socketPath, ...args], { encoding:'utf8', timeout:15000 });
@@ -115,12 +115,12 @@ try {
   // Staging must not unload or change the live coordinate system; explicit preview has its own goal.
   await pause(2200);
   await debug('reference_capture');
-  await assert.rejects(debug('mode', {mode:'follow',p:6}), /unknown field|invalid/i);
-  await debug('mode', {mode:'follow'});
+  await assert.rejects(debug('mode', {mode:'hold',p:6}), /unknown field|invalid/i);
+  await debug('mode', {mode:'hold'});
   const supported = await debug('scan');
   const reference21 = supported.reference_ticks[1];
   const staged = await debug('joint_calibration', {id:21,direction:1,min_ticks:reference21-200,max_ticks:reference21+200,mirror:true});
-  assert.equal(staged.mode,'follow');
+  assert.equal(staged.mode,'hold');
   assert.deepEqual(staged.settings.map(j=>j.offset_ticks),supported.settings.map(j=>j.offset_ticks));
   const afterStage = await debug('scan');
   assert.ok(afterStage.readings.every(r=>r.torque===true));
@@ -130,26 +130,28 @@ try {
   await assert.rejects(debug('gain',{id:20,p:33}), /unknown variant|invalid/i);
   const held20=await debug('joint_mode',{id:20,mode:'hold'});
   assert.equal(held20.readings.find(r=>r.id===20).p,8,'holding uses the configured global normal gain');
-  assert.equal(held20.readings.find(r=>r.id===21).p,4,'following uses the configured global limp gain');
+  assert.equal(held20.readings.find(r=>r.id===21).p,8,'holding uses the configured global normal gain');
   const capped20=await debug('output_limit',{id:20,limit:350});
   assert.equal(capped20.joint_states.find(j=>j.id===20).output_ceiling,350);
   assert.equal(capped20.readings.find(r=>r.id===20).output_limit,350);
   await debug('move_to_limit',{id:21,ticks:reference21+120,min_ticks:reference21-200,max_ticks:reference21+200});
   const concurrent=await debug('move_to_limit',{id:20,ticks:reference20+96,min_ticks:reference20-200,max_ticks:reference20+200});
-  assert.equal(concurrent.joint_states.find(j=>j.id===20).mode,'moving');
-  assert.equal(concurrent.joint_states.find(j=>j.id===21).mode,'moving');
-  assert.equal(concurrent.joint_states.find(j=>j.id===22).mode,'follow');
+  // Fake IO can reach the exact goal before the next IPC reply is sampled.
+  // Both active movement and the resulting hold are valid; final positions are checked below.
+  assert.ok(['moving','hold'].includes(concurrent.joint_states.find(j=>j.id===20).mode));
+  assert.ok(['moving','hold'].includes(concurrent.joint_states.find(j=>j.id===21).mode));
+  assert.equal(concurrent.joint_states.find(j=>j.id===22).mode,'hold');
   const partlyOff=await debug('joint_mode',{id:22,mode:'off'});
   assert.equal(partlyOff.joint_states.find(j=>j.id===22).mode,'off');
-  assert.equal(partlyOff.joint_states.find(j=>j.id===20).mode,'moving');
+  assert.ok(['moving','hold'].includes(partlyOff.joint_states.find(j=>j.id===20).mode));
   await until(async()=>!(await debug('status')).moving,'concurrent explicit previews never completed');
   const afterMove = await debug('scan');
   assert.equal(afterMove.readings.find(r=>r.id===21).ticks,reference21+120);
   assert.equal(afterMove.readings.find(r=>r.id===20).ticks,reference20+96);
   assert.deepEqual(afterMove.readings.filter(r=>![20,21].includes(r.id)).map(r=>r.ticks),supported.readings.filter(r=>![20,21].includes(r.id)).map(r=>r.ticks));
   assert.equal(afterMove.joint_states.find(j=>j.id===20).mode,'hold');
-  assert.equal(afterMove.joint_states.find(j=>j.id===21).mode,'follow');
-  assert.equal(afterMove.mode,'follow');
+  assert.equal(afterMove.joint_states.find(j=>j.id===21).mode,'hold');
+  assert.equal(afterMove.mode,'hold');
   await debug('mode',{mode:'off'});
   repeated = await debug('reference_prepare');
   // Restore this simulator joint to its standard-pose coordinate for the capture fixture.
@@ -226,7 +228,42 @@ try {
   assert.equal(await readFile(params, 'utf8'), locked);
   await call('robot.setHardware', { servo_driver: 'feetech1910', normal_p: 6 });
   assert.equal((await call('robot.hardware')).normal_p, 6, 'CLI port override must not lock gain editing');
-  console.log('PASS: fake commissioning, atomic hardware edit, safe port handover, individual zero, independent IMU/units, reboot persistence, explicit finish, CLI override.');
+  await stop();
+  // A fresh device uses candidate previews, then one independent all-joint zero commit.
+  await rm(calibration, { force: true });
+  await start();
+  ctl(['debug','enter','--yes','--json']);
+  const editor = ctl(['debug','zero-prepare','--yes','--json']);
+  assert.equal(editor.zero_offset_editor.length, 15);
+  assert.equal(editor.mode, 'hold');
+  const anchor = editor.zero_offset_editor[0];
+  const hardwareOffsets = editor.readings.map(r => r.offset_ticks);
+  for (let n = 0; n < 2; n++) {
+    ctl(['debug','zero-preview','--id', String(anchor.id), '--offset',String(anchor.initial_offset+1),'--yes','--json']);
+    await until(async () => !(await debug('status')).moving, 'zero preview did not finish');
+    const current = await debug('scan');
+    assert.equal(current.readings[0].ticks, anchor.start_ticks+1);
+    assert.deepEqual(current.readings.map(r=>r.offset_ticks),hardwareOffsets);
+  }
+  await assert.rejects(debug('mode',{mode:'follow'}), /unknown variant|invalid/);
+  await pause(2200);
+  const savedZero = ctl(['debug','zero-save','--yes','--json']);
+  assert.deepEqual(savedZero.reference_ticks, Array(15).fill(2048));
+  assert.ok(savedZero.readings.every(r=>r.torque===true));
+  assert.equal(savedZero.readings[0].offset_ticks,anchor.initial_offset+1);
+  assert.equal(savedZero.zero_offset_editor,null);
+  await debug('joint_return_zero',{id:anchor.id});
+  await until(async () => !(await debug('status')).moving, 'staged zero return did not finish');
+  assert.equal((await debug('scan')).readings[0].ticks,2048);
+  await debug('exit');
+  await stop(); await start();
+  const zeroRestored = await debug('status');
+  assert.deepEqual(zeroRestored.reference_ticks,Array(15).fill(2048));
+  assert.equal(zeroRestored.active,false);
+  const resumedZero = await debug('enter');
+  assert.equal(resumedZero.readings[0].offset_ticks, anchor.initial_offset+1);
+  assert.ok(resumedZero.readings.every(r=>r.torque===false));
+  console.log('PASS: fake commissioning, atomic hardware edit, safe port handover, individual zero, independent IMU/units, reboot persistence, explicit finish, CLI override, immutable zero previews and RAM-only zero staging and re-entry.');
 } catch (error) {
   console.error(log.slice(-4000)); throw error;
 } finally {

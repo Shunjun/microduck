@@ -57,7 +57,7 @@ impl ImuDiagnostics {
     }
 }
 
-/// Readiness counts distinct samples. A fault or transport error clears the warm-up.
+/// Readiness counts distinct samples. Invalid sensor data or expiry clears the warm-up.
 pub struct ImuV1 {
     decoder: SflpDecoder,
     mount: [f64; 4],

@@ -10,12 +10,18 @@ struct Journal {
     original_document: Option<Vec<u8>>,
     original_output_limits: [u16; NUM_JOINTS],
     hardware_started: bool,
+    //Compatible: older journals only tracked persistent writes.
+    #[serde(default)]
+    volatile_started: bool,
     //Compatible: journals written before API 87 have no completion record.
     #[serde(default)]
     committed: Option<Completed>,
 }
 #[derive(Serialize, Deserialize)]
 struct Completed {
+    //Compatible: older completion records always targeted the final profile.
+    #[serde(default)]
+    checkpoint_only: bool,
     hardware: Snapshot,
     document: Vec<u8>,
 }
@@ -29,7 +35,10 @@ pub(super) fn journal_path(path: &Path) -> PathBuf {
     path.with_extension("servo-transaction.json")
 }
 pub(super) fn recovery_required(path: &Path) -> bool {
-    pending(path) && load(path).map(|j| j.hardware_started).unwrap_or(true)
+    pending(path)
+        && load(path)
+            .map(|j| j.hardware_started || j.volatile_started)
+            .unwrap_or(true)
 }
 pub(crate) fn pending(path: &Path) -> bool {
     journal_path(path).exists()
@@ -122,11 +131,53 @@ pub(super) fn begin<T: duck_control::RobotIo>(
             original_document,
             original_output_limits,
             hardware_started: false,
+            volatile_started: false,
             committed: None,
         },
     )?;
     Ok(original)
 }
+/// Open volatile hardware limits on debug entry, before any joint can be enabled.
+/// The original transaction snapshot remains the rollback boundary.
+pub(super) fn open_debug_limits<T: duck_control::RobotIo>(
+    path: &Path,
+    io: &mut duck_control::safety::Safety<T>,
+) -> Result<(), String> {
+    let mut target = io.calibration_snapshot().map_err(|e| e.to_string())?;
+    if target.driver != Driver::Feetech1910 {
+        return Err("debug limit preparation requires Feetech".into());
+    }
+    for j in &mut target.joints {
+        j.min = 0;
+        j.max = 4095;
+    }
+    // A failed partial operation must block holding until recovery succeeds.
+    let mut journal = load(path)?;
+    journal.volatile_started = true;
+    save(path, &journal)?;
+    io.calibration_apply_limits(&target)
+        .map_err(|e| e.to_string())?;
+    journal.volatile_started = false;
+    save(path, &journal)
+}
+
+/// User-selected runtime ceilings must survive debug cleanup, unlike temporary holding caps.
+pub(super) fn remember_output_limit(path: &Path, id: u8, limit: u16) -> Result<(), String> {
+    if !pending(path) {
+        return Ok(());
+    }
+    let i = JOINT_IDS
+        .iter()
+        .position(|&joint| joint == id)
+        .ok_or("unknown joint")?;
+    if limit > 1000 {
+        return Err("output limit must be 0..1000".into());
+    }
+    let mut journal = load(path)?;
+    journal.original_output_limits[i] = limit;
+    save(path, &journal)
+}
+
 pub(super) fn target(
     original: &Snapshot,
     joints: &[JointSetting; NUM_JOINTS],
@@ -207,6 +258,7 @@ pub(super) fn commit<T: duck_control::RobotIo>(
     // This durable marker distinguishes committed hardware/metadata from a partial write.
     // If cleanup is interrupted, recovery retires the checkpoint without another EEPROM write.
     journal.committed = Some(Completed {
+        checkpoint_only: false,
         hardware: target,
         document,
     });
@@ -214,6 +266,37 @@ pub(super) fn commit<T: duck_control::RobotIo>(
     checkpoint::clear(path)?;
     clear(path)
 }
+/// Confirm zero in RAM and the host checkpoint. EEPROM is untouched until Finish.
+pub(super) fn stage_zero<T: duck_control::RobotIo>(
+    path: &Path,
+    io: &mut duck_control::safety::Safety<T>,
+    joints: &[JointSetting; NUM_JOINTS],
+    doc: &Value,
+) -> Result<(), String> {
+    let mut target = io.calibration_snapshot().map_err(|e| e.to_string())?;
+    if target.driver != Driver::Feetech1910 {
+        return Err("XL330 does not use adjustable zero offsets".into());
+    }
+    for (r, j) in target.joints.iter_mut().zip(joints) {
+        if r.id != j.id {
+            return Err("zero stage identity mismatch".into());
+        }
+        r.offset = j.offset_ticks.ok_or("missing candidate offset")?;
+    }
+    target.validate().map_err(|e| e.to_string())?;
+    let mut journal = load(path)?;
+    journal.volatile_started = true;
+    save(path, &journal)?;
+    io.calibration_apply_ram_offsets(&target)
+        .map_err(|e| e.to_string())?;
+    if io.calibration_snapshot().map_err(|e| e.to_string())? != target {
+        return Err("RAM zero offset readback mismatch".into());
+    }
+    checkpoint::save(path, doc)?;
+    journal.volatile_started = false;
+    save(path, &journal)
+}
+
 fn restore_output_limits<T: duck_control::RobotIo>(
     io: &mut duck_control::safety::Safety<T>,
     limits: &[u16; NUM_JOINTS],
@@ -260,6 +343,25 @@ pub(super) fn recover<T: duck_control::RobotIo>(
     })
     .map_err(|e| e.to_string())?;
     if let Some(done) = &journal.committed {
+        if done.checkpoint_only {
+            let actual = io.calibration_snapshot().map_err(|e| e.to_string())?;
+            if actual.driver != done.hardware.driver
+                || actual.joints.len() != done.hardware.joints.len()
+                || actual
+                    .joints
+                    .iter()
+                    .zip(&done.hardware.joints)
+                    .any(|(a, b)| {
+                        (a.id, a.model, &a.firmware, a.mode, a.offset, a.locked)
+                            != (b.id, b.model, &b.firmware, b.mode, b.offset, b.locked)
+                    })
+            {
+                return Err("saved zero offsets differ from their recovery record".into());
+            }
+            let doc: Value = serde_json::from_slice(&done.document).map_err(|e| e.to_string())?;
+            checkpoint::save(path, &doc)?;
+            return clear(path);
+        }
         if io.calibration_snapshot().map_err(|e| e.to_string())? != done.hardware
             || std::fs::read(path).map_err(|e| e.to_string())? != done.document
         {
@@ -335,11 +437,120 @@ pub(super) fn recover<T: duck_control::RobotIo>(
                 max_ticks: Some(r.max),
             }
         });
+        if journal.original.driver == Driver::Feetech1910 {
+            io.calibration_apply_ram_offsets(&journal.original)
+                .map_err(|e| e.to_string())?;
+            io.calibration_apply_limits(&journal.original)
+                .map_err(|e| e.to_string())?;
+        }
         io.servo_debug(&DeviceOp::Configure { joints })
             .map_err(|e| e.to_string())?;
     }
     restore_output_limits(io, &journal.original_output_limits)?;
     clear(path)
+}
+
+/// Stage one offset without accessing any other servo's live registers.
+pub(super) fn stage_joint_zero<T: duck_control::RobotIo>(
+    path: &Path,
+    io: &mut duck_control::safety::Safety<T>,
+    joint: JointSetting,
+    doc: &Value,
+) -> Result<(), String> {
+    let mut target = io
+        .calibration_snapshot_joint(joint.id)
+        .map_err(|e| e.to_string())?;
+    if target.driver != Driver::Feetech1910 || target.joints.len() != 1 {
+        return Err("selected offset requires Feetech".into());
+    }
+    target.joints[0].offset = joint.offset_ticks.ok_or("missing candidate offset")?;
+    let mut journal = load(path)?;
+    journal.volatile_started = true;
+    save(path, &journal)?;
+    io.calibration_apply_ram_offsets(&target)
+        .map_err(|e| e.to_string())?;
+    if io
+        .calibration_snapshot_joint(joint.id)
+        .map_err(|e| e.to_string())?
+        != target
+    {
+        return Err("selected RAM offset readback mismatch".into());
+    }
+    checkpoint::save(path, doc)?;
+    journal.volatile_started = false;
+    save(path, &journal)
+}
+
+/// A selected maintenance save updates the rollback boundary, not other servos.
+pub(super) fn commit_joint<T: duck_control::RobotIo>(
+    path: &Path,
+    io: &mut duck_control::safety::Safety<T>,
+    joint: JointSetting,
+    mut doc: Value,
+) -> Result<(), String> {
+    let mut journal = load(path)?;
+    let i = journal
+        .original
+        .joints
+        .iter()
+        .position(|r| r.id == joint.id)
+        .ok_or("unknown selected servo")?;
+    let mut target = Snapshot {
+        driver: journal.original.driver,
+        joints: vec![journal.original.joints[i].clone()],
+    };
+    let r = &mut target.joints[0];
+    if target.driver == Driver::Feetech1910 {
+        r.offset = joint.offset_ticks.ok_or("missing selected offset")?;
+    }
+    r.min = joint.min_ticks.ok_or("missing selected minimum")?;
+    r.max = joint.max_ticks.ok_or("missing selected maximum")?;
+    r.locked = true;
+    target.validate().map_err(|e| e.to_string())?;
+    if target.joints[0] != journal.original.joints[i] {
+        journal.hardware_started = true;
+        save(path, &journal)?;
+        io.calibration_apply_joint(&target)
+            .map_err(|e| e.to_string())?;
+    }
+    io.servo_configure_joint(joint).map_err(|e| e.to_string())?;
+    journal.original.joints[i] = target.joints[0].clone();
+    doc["servo_calibration_storage"] = json!("device-v1");
+    doc["initialized"] = json!(true);
+    doc["servo_driver"] = json!(journal.original.driver);
+    doc["servo_identity"] = json!(
+        journal
+            .original
+            .joints
+            .iter()
+            .map(|r| json!({"id":r.id,"model":r.model,"firmware":r.firmware,"mode":r.mode}))
+            .collect::<Vec<_>>()
+    );
+    doc["joints"] = json!(
+        doc["joints"]
+            .as_array()
+            .ok_or("missing joint metadata")?
+            .iter()
+            .map(|j| json!({"id":j["id"],"direction":j["direction"]}))
+            .collect::<Vec<_>>()
+    );
+    for key in [
+        "commissioning_reference_ticks",
+        "commissioning_reference_angles",
+        "commissioning_joint_calibrated",
+        "commissioning_mirrored",
+        "commissioning_pending",
+    ] {
+        doc.as_object_mut()
+            .ok_or("invalid maintenance document")?
+            .remove(key);
+    }
+    let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
+    atomic_bytes(path, &bytes)?;
+    journal.original.joints[i] = target.joints[0].clone();
+    journal.original_document = Some(bytes);
+    journal.hardware_started = false;
+    save(path, &journal)
 }
 
 #[cfg(test)]
@@ -349,6 +560,42 @@ mod tests {
         FakeIo,
         safety::{Safety, SafetyConfig},
     };
+    #[test]
+    fn failed_zero_checkpoint_rolls_back_ram_without_claiming_the_step_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.json");
+        let mut io = Safety::new(FakeIo::new(), SafetyConfig::default());
+        let original = begin(&path, &mut io).unwrap();
+        let mut joints = duck_control::servo_debug::settings();
+        for joint in &mut joints {
+            joint.zero_ticks = Some(2048);
+            joint.offset_ticks = Some(100);
+        }
+        let doc = json!({"joints": joints, "commissioning_reference_ticks": ([2048; NUM_JOINTS])});
+        std::fs::create_dir(checkpoint::path(&path)).unwrap();
+        assert!(stage_zero(&path, &mut io, &joints, &doc).is_err());
+        assert!(!committed(&path).unwrap());
+        assert!(recovery_required(&path));
+        let saved = io.calibration_snapshot().unwrap();
+        assert_eq!(saved.joints[0].offset, 100);
+        for (a, b) in saved.joints.iter().zip(&original.joints) {
+            assert_eq!((a.min, a.max), (b.min, b.max));
+        }
+        std::fs::remove_dir(checkpoint::path(&path)).unwrap();
+        recover(&path, &mut io).unwrap();
+        assert_eq!(io.calibration_snapshot().unwrap(), original);
+        assert!(!checkpoint::pending(&path));
+        assert!(
+            !path.exists(),
+            "zero save is a checkpoint, not a completed direction/limit profile"
+        );
+        assert!(
+            io.servo_debug(&DeviceOp::Read)
+                .unwrap()
+                .iter()
+                .all(|r| r.torque == Some(false))
+        );
+    }
     #[test]
     fn cleanup_failure_recovers_completed_commit_without_rolling_it_back() {
         let dir = tempfile::tempdir().unwrap();
