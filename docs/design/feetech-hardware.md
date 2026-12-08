@@ -32,7 +32,7 @@ port = "/dev/ttyS0"
 
 「配置 → 硬件」同时报告已保存的 `configured_port`、控制线程的 `effective_port` 和总线连接状态。`--port` 显式覆盖时，页面禁止编辑端口，后端同样拒绝；默认安装 unit 不携带端口参数。网页保存使用既有分层编辑器：默认 `/etc/robot/robotd.toml` 是基础层，设备用户修改进入 `/var/lib/robot/robotd.toml`，显式自定义路径则直接编辑该文件。端口和 P 更新完成校验及一次原子保存后，通知唯一控制线程停用运动、卸力、释放旧 IO，再打开并验证新连接。保存成功不等于总线已连接；连接失败明确报告，不恢复旧的运动意图。驱动品牌切换通过 `restart_required` 提示重启；此时整组硬件参数（包括端口和 P）都等待重启，不能用旧协议去探测新硬件端口。
 
-正常 P 使用 `policy.gain`，卸力/摔倒 P 使用 `safety.gain_limp`；网页调试的临时保持 P 是单独的会话值。P=0 也不等于执行扭矩关闭。
+正常 P 使用 `policy.gain`，卸力/摔倒 P 使用 `safety.gain_limp`；网页调试保持使用同一个正常 P，不另设会话 P。P=0 也不等于执行扭矩关闭。
 
 设备初始化元数据默认存于 `/etc/robot/feetech1910.json`（沿用路径，两类驱动均可使用）。完成后的 `device-v1` 文件仅保存方向、驱动/型号/固件/模式身份、IMU 和单位，不保存编码器零位或限位。缺少、旧格式、身份不一致或有待恢复事务时进入受限装机，保留网页接口，禁止普通运动。XL330 保留原寄存器检查和替换舵机流程，但不再在启动时覆盖角度限位。最终写入及恢复机制由 [Servo Studio](servo-studio.md) 维护。普通 `--fake`、`--sim` 不需要此文件；显式临时路径可验证模拟初始化。
 训练模型及舵机动态配置由配套 `microduck_rl` 仓库维护。主控端协议实现与训练模型能否迁移，是两个独立的验证阶段。
@@ -80,7 +80,7 @@ IMU 参考
 不采用旧版地址 124 的 IMU 数据布局，也不采用 Dynamixel 2.0 的 CRC/fast sync read。
 
 只统计计数变化的有效样本；连续收到相同计数不会推进 25 个样本的预热。计数 255→0 正常处理。
-状态故障、非法四元数、超时/短包、过期诊断或恢复次数变化都会清除就绪状态并重新预热。
+IMU 状态故障、非法四元数、无效或过期诊断、恢复次数变化会清除就绪状态并重新预热。通信超时/短包仍拒绝当帧，但不会清空最近有效姿态的收敛状态；就绪仍受 100 ms 样本时效限制，过期后必须重新预热。
 没有新样本超过 100 ms 时拒绝该帧。bit3 表示读取过慢，不单独使姿态失效。
 全零四元数字节是固件的未就绪标记；负零编码的单位姿态可正常解码。
 
@@ -147,7 +147,7 @@ cargo test -p duck-control
 cargo clippy -p duck-control --all-targets -- -D warnings
 ```
 
-测试覆盖混合总线排序、版本拒绝、读错后清除就绪状态、采样计数回绕、重复采样预热、冻结超时、
+测试覆盖混合总线排序、版本拒绝、短通信错误保留有时效的就绪状态、真实 IMU 故障重新预热、采样计数回绕、重复采样预热、冻结超时、
 实际串口包的校验和/回包 ID/设备错误、非法 fp16、诊断版本、符号幅值/关节单位转换、整批拒绝非法目标和写入地址。
 不连接真实串口，不代表已通过 Orange Pi/HD1910 的电气或运动测试。
 
@@ -159,3 +159,13 @@ cargo clippy -p duck-control --all-targets -- -D warnings
 在 192.168.11.170 实机只读检查时，这两个引脚均为 OFF，没有 /dev/i2c-0，orangepiEnv.txt 没有 overlays 项；系统具备 /boot/dtb-6.6.98-sun60iw2/allwinner/overlay/sun60i-a733-i2c0.dtbo。未修改启动配置、未重启、未读取到该总线上的芯片 ID。现有其他 I²C 节点属于别的控制器，不可据此认为排针总线已启用。
 
 HAT 有不同硬件修订，头部芯片不能只凭“原版 HAT”认定为 BMI088；开启对应总线后，应只读芯片身份确定使用 BMI088 或相应 LSM 系列驱动。当前 tofd 的 Zero3 路径预期 BMI088，头部数据流默认关闭。通过显式 bus 配置选择正确总线，不应为改一个总线而冒用另一整机板型。
+
+
+### Selected-joint fine adjustment
+
+Studio separates live position previews from settings awaiting Save. A candidate offset previews at `baseline goal + candidate offset - baseline hardware offset`; the baseline is the commanded goal, never an accumulated feedback sample. Ordinary target previews retain the candidate offset correction. The preview stays in the old hardware coordinate frame. Saving a changed offset verifies its expected old register value, stages the offset in RAM and translates the controller's held goal once by `old offset - new offset`. It preserves other joints' settings and commissioning progress. During commissioning EEPROM remains untouched until Finish; initialized maintenance uses a selected-servo identity-verified commit that restores its prior hold/off state. Output ceilings are edited as drafts and applied on Save through the existing recovery-journal ceiling path. API 95 adds `joint_adjustment`; upgrade robotd, Studio and robotctl together.
+
+Position previews are available in active servo debug sessions on initialized robots as well as during first-time commissioning. Preview ranges need not include the standard reference; only saving calibration requires a reference-compatible interval. Exact preview goals are sent immediately, including one-tick edits inside the arrival tolerance. A preview may retarget its own joint, while ordinary explicit motions keep exclusive ownership.
+
+
+Single-servo operations validate only their own feedback. Pending previews are tracked by servo ID; a failure does not discard another servo's queued request. Editing a partial limit input does not block zero-offset previews or Reset. Unloaded zero-offset edits never enable torque; their candidates may be saved without requiring measured arrival. Maintenance saves persist only the selected servo, preserve other servos' goals/output states, and advance that servo's rollback boundary so Exit does not undo a successful save. Output-ceiling-only saves do not write zero/limit EEPROM. The existing sustained hardware-fault and load protection still applies independently of metadata validation.

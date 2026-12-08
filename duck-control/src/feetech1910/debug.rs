@@ -75,12 +75,10 @@ pub fn exchange<B: RegisterBus>(
     }
     let mut write: Option<(Vec<u8>, u8, Vec<Vec<u8>>)> = None;
     match op {
-        DeviceOp::Position { id, ticks }
-        | DeviceOp::FollowPosition { id, ticks }
-        | DeviceOp::CommissioningPosition { id, ticks } => {
+        DeviceOp::Position { id, ticks } | DeviceOp::CommissioningPosition { id, ticks } => {
             if !(0..=4095).contains(ticks) {
                 return Err(error(format!(
-                    "servo {id}: goal {ticks} outside position-mode command range 0..4095; prepare midpoint before enabling follow"
+                    "servo {id}: goal {ticks} outside position-mode command range 0..4095; prepare midpoint before holding"
                 )));
             }
             let j = settings
@@ -248,6 +246,63 @@ impl crate::RobotIo for CommissioningIo {
         let ids: Vec<_> = self.settings.iter().map(|joint| joint.id).collect();
         super::calibration::snapshot(&mut self.bus, &ids)
     }
+    fn calibration_snapshot_joint(&mut self, id: u8) -> Result<crate::servo_calibration::Snapshot> {
+        if !self.settings.iter().any(|j| j.id == id) {
+            return Err(error("unknown servo"));
+        }
+        super::calibration::snapshot(&mut self.bus, &[id])
+    }
+    fn calibration_apply_joint(
+        &mut self,
+        snapshot: &crate::servo_calibration::Snapshot,
+    ) -> Result<()> {
+        if snapshot.joints.len() != 1
+            || !self.settings.iter().any(|j| j.id == snapshot.joints[0].id)
+        {
+            return Err(error("invalid selected-servo snapshot"));
+        }
+        super::calibration::apply_debug_joint(&mut self.bus, snapshot)
+    }
+    fn servo_configure_joint(&mut self, joint: crate::servo_debug::JointSetting) -> Result<()> {
+        joint.validate()?;
+        let i = self
+            .settings
+            .iter()
+            .position(|j| j.id == joint.id)
+            .ok_or_else(|| error("unknown servo"))?;
+        self.settings[i] = joint;
+        self.offsets_required[i] = joint.offset_ticks.is_some();
+        Ok(())
+    }
+    fn calibration_apply_limits(
+        &mut self,
+        snapshot: &crate::servo_calibration::Snapshot,
+    ) -> Result<()> {
+        super::calibration::apply_limits(&mut self.bus, snapshot)
+    }
+    fn calibration_apply_ram_offsets(
+        &mut self,
+        snapshot: &crate::servo_calibration::Snapshot,
+    ) -> Result<()> {
+        if snapshot
+            .joints
+            .iter()
+            .any(|r| !self.settings.iter().any(|j| j.id == r.id))
+        {
+            return Err(error("unknown RAM offset ID"));
+        }
+        let was_ready = self.offsets_ready;
+        self.offsets_ready = false;
+        super::calibration::apply_ram_offsets(&mut self.bus, snapshot)?;
+        for r in &snapshot.joints {
+            let i = self.settings.iter().position(|j| j.id == r.id).unwrap();
+            self.settings[i].offset_ticks = Some(r.offset);
+            self.offsets_required[i] = true;
+        }
+        self.offsets_ready = was_ready || snapshot.joints.len() == NUM_JOINTS;
+        Ok(())
+    }
+
     fn calibration_apply(&mut self, snapshot: &crate::servo_calibration::Snapshot) -> Result<()> {
         self.offsets_ready = false;
         self.offsets_required = [true; NUM_JOINTS];
@@ -269,6 +324,10 @@ impl crate::RobotIo for CommissioningIo {
     }
     fn debug_set_imu_mount(&mut self, _mount: [f64; 4]) -> Result<()> {
         Ok(())
+    }
+
+    fn servo_inspect(&mut self, id: u8) -> Result<serde_json::Value> {
+        super::debug::inspect(&mut self.bus, id)
     }
 
     fn servo_debug(&mut self, op: &DeviceOp) -> Result<Vec<JointReading>> {
@@ -537,5 +596,63 @@ mod tests {
             assert_eq!(readings[0].ticks.unwrap(), ticks);
             assert!(bus.writes.is_empty());
         }
+    }
+}
+
+/// Passive snapshot: never changes torque, limits, offsets or goal positions.
+pub(super) fn inspect<B: RegisterBus>(bus: &mut B, id: u8) -> Result<serde_json::Value> {
+    if !crate::JOINT_IDS.contains(&id) {
+        return Err(error("unknown servo ID"));
+    }
+    let bytes = bus.read(id, 0, 71)?;
+    if bytes.len() != 71 {
+        return Err(error("incomplete register snapshot"));
+    }
+    let word = |a: usize| u16::from_le_bytes([bytes[a], bytes[a + 1]]);
+    let signed = |a: usize| super::feedback::signed_magnitude(word(a));
+    Ok(serde_json::json!({
+        "id": id, "min_ticks": word(9), "max_ticks": word(11),
+        "eeprom_output_limit": word(16), "preset_p": bytes[21],
+        "offset_ticks": signed(31), "work_mode": bytes[33],
+        "torque": bytes[40], "acceleration": bytes[41],
+        "goal_ticks": signed(42), "goal_raw": word(42),
+        "time_raw": word(44), "speed_raw": word(46),
+        "output_limit": word(48), "runtime_p": bytes[50], "eeprom_lock": bytes[55],
+        "position_ticks": signed(56), "load_raw": word(60),
+        "voltage": f64::from(bytes[62])*0.1, "temperature": bytes[63],
+        "status": bytes[65], "moving": bytes[66],
+        "register_67_raw": word(67), "current_raw": word(69)
+    }))
+}
+
+#[cfg(test)]
+mod inspect_tests {
+    use super::*;
+    struct ReadOnlyBus;
+    impl RegisterBus for ReadOnlyBus {
+        fn read(&mut self, id: u8, address: u8, length: u8) -> Result<Vec<u8>> {
+            assert_eq!((id, address, length), (34, 0, 71));
+            let mut b = vec![0; 71];
+            b[42..44].copy_from_slice(&1518u16.to_le_bytes());
+            b[56..58].copy_from_slice(&1992u16.to_le_bytes());
+            b[31..33].copy_from_slice(&(0x8000u16 | 2029).to_le_bytes());
+            b[50] = 6;
+            Ok(b)
+        }
+        fn sync_read(&mut self, _: &[u8], _: u8, _: u8) -> Result<Vec<Vec<u8>>> {
+            panic!("unexpected sync read")
+        }
+        fn sync_write(&mut self, _: &[u8], _: u8, _: &[Vec<u8>]) -> Result<()> {
+            panic!("inspection must never write")
+        }
+    }
+    #[test]
+    fn snapshot_distinguishes_actual_goal_from_feedback_without_writes() {
+        let r = inspect(&mut ReadOnlyBus, 34).unwrap();
+        assert_eq!(r["goal_ticks"], 1518);
+        assert_eq!(r["position_ticks"], 1992);
+        assert_eq!(r["offset_ticks"], -2029);
+        assert_eq!(r["runtime_p"], 6);
+        assert!(inspect(&mut ReadOnlyBus, 200).is_err());
     }
 }

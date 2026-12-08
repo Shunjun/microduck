@@ -218,6 +218,24 @@ impl RobotIo for BusIo {
     fn calibration_snapshot(&mut self) -> Result<duck_control::servo_calibration::Snapshot> {
         dispatch!(self, calibration_snapshot)
     }
+    fn calibration_snapshot_joint(
+        &mut self,
+        id: u8,
+    ) -> Result<duck_control::servo_calibration::Snapshot> {
+        dispatch!(self, calibration_snapshot_joint, id)
+    }
+    fn calibration_apply_joint(
+        &mut self,
+        snapshot: &duck_control::servo_calibration::Snapshot,
+    ) -> Result<()> {
+        dispatch!(self, calibration_apply_joint, snapshot)
+    }
+    fn servo_configure_joint(
+        &mut self,
+        joint: duck_control::servo_debug::JointSetting,
+    ) -> Result<()> {
+        dispatch!(self, servo_configure_joint, joint)
+    }
     fn calibration_apply(
         &mut self,
         snapshot: &duck_control::servo_calibration::Snapshot,
@@ -225,11 +243,27 @@ impl RobotIo for BusIo {
         dispatch!(self, calibration_apply, snapshot)
     }
 
+    fn calibration_apply_limits(
+        &mut self,
+        snapshot: &duck_control::servo_calibration::Snapshot,
+    ) -> Result<()> {
+        dispatch!(self, calibration_apply_limits, snapshot)
+    }
+    fn calibration_apply_ram_offsets(
+        &mut self,
+        snapshot: &duck_control::servo_calibration::Snapshot,
+    ) -> Result<()> {
+        dispatch!(self, calibration_apply_ram_offsets, snapshot)
+    }
     fn debug_imu(&mut self) -> Result<duck_control::servo_debug::ImuReading> {
         dispatch!(self, debug_imu)
     }
     fn debug_set_imu_mount(&mut self, mount: [f64; 4]) -> Result<()> {
         dispatch!(self, debug_set_imu_mount, mount)
+    }
+
+    fn servo_inspect(&mut self, id: u8) -> Result<serde_json::Value> {
+        dispatch!(self, servo_inspect, id)
     }
 
     fn servo_debug(

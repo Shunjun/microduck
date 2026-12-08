@@ -7,14 +7,12 @@ use serde_json::{Value, json};
 pub(super) enum Mode {
     Off,
     Hold,
-    Follow,
 }
 impl Mode {
     fn name(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::Hold => "hold",
-            Self::Follow => "follow",
         }
     }
 }
@@ -32,7 +30,7 @@ pub(super) enum DebugCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Exit, unload and cancel any temporary calibration. This permits updating.
+    /// Exit and unload; retain saved commissioning progress without persisting EEPROM.
     Exit {
         #[arg(long)]
         yes: bool,
@@ -44,7 +42,7 @@ pub(super) enum DebugCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Select off/hold/follow using the global hardware gain settings.
+    /// Select off/hold using the global hardware gain settings.
     Mode {
         mode: Mode,
         #[arg(long)]
@@ -54,6 +52,31 @@ pub(super) enum DebugCommand {
     },
     /// Start a NEW temporary midpoint calibration; resets all current draft progress.
     Prepare {
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start/resume zero-offset adjustment without writing offset registers.
+    ZeroPrepare {
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Preview one candidate offset as an absolute servo target.
+    ZeroPreview {
+        #[arg(long)]
+        id: u8,
+        #[arg(long, allow_hyphen_values = true)]
+        offset: i32,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stage candidate offsets in RAM and the host checkpoint; preserve hold/off states.
+    ZeroSave {
         #[arg(long)]
         yes: bool,
         #[arg(long)]
@@ -105,12 +128,24 @@ impl DebugCommand {
                 (v, yes, json)
             }
             Self::Prepare { yes, json } => (json!({"op":"reference_prepare"}), yes, json),
+            Self::ZeroPrepare { yes, json } => (json!({"op":"zero_offsets_prepare"}), yes, json),
+            Self::ZeroPreview {
+                id,
+                offset,
+                yes,
+                json,
+            } => (
+                json!({"op":"zero_offset_preview", "id":id, "offset":offset}),
+                yes,
+                json,
+            ),
+            Self::ZeroSave { yes, json } => (json!({"op":"zero_offsets_save"}), yes, json),
             Self::Capture { yes, json } => (json!({"op":"reference_capture"}), yes, json),
             Self::Finish { yes, json } => (json!({"op":"finish"}), yes, json),
             Self::Request { params, yes, json } => (params, yes, json),
         };
         if !yes {
-            return Err(Failure::new(exit::USAGE, "debug changes may unload or power joints; support the robot and re-run with --yes. Exit/prepare cancel temporary calibration progress.".into()));
+            return Err(Failure::new(exit::USAGE, "debug changes may unload or power joints; support the robot and re-run with --yes. Saved commissioning progress is retained across Exit.".into()));
         }
         Ok((params, json))
     }
@@ -161,7 +196,9 @@ pub(super) fn run(socket: &Path, command: DebugCommand) -> Result<(), Failure> {
             println!("feedback: {error}");
         }
         if params["op"] == "exit" {
-            println!("session closed; joints unloaded; temporary calibration discarded");
+            println!(
+                "session closed; joints unloaded; staged calibration retained; EEPROM unchanged"
+            );
         }
     }
     Ok(())
@@ -206,14 +243,14 @@ mod tests {
         );
         assert_eq!(
             DebugCommand::Mode {
-                mode: Mode::Follow,
+                mode: Mode::Hold,
                 yes: true,
                 json: false
             }
             .args()
             .unwrap()
             .0,
-            json!({"op":"mode","mode":"follow"})
+            json!({"op":"mode","mode":"hold"})
         );
     }
     #[test]
@@ -266,7 +303,7 @@ mod tests {
                 }
             } else {
                 DebugCommand::Mode {
-                    mode: Mode::Follow,
+                    mode: Mode::Hold,
                     yes: true,
                     json: true,
                 }
@@ -281,7 +318,7 @@ mod tests {
             );
             if !exit_session {
                 assert!(last["params"].get("p").is_none());
-                assert_eq!(last["params"]["mode"], "follow");
+                assert_eq!(last["params"]["mode"], "hold");
             }
         }
     }

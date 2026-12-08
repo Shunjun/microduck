@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { debug, message, robot, useConnected } from './api'
+import { requestQueue } from './request-queue'
 import type { DebugState, Hardware } from './model'
 
 export function useHardware() {
@@ -39,9 +40,9 @@ export function useHardware() {
 export function useDebug() {
   const [state, setState] = useState<DebugState | null>(null)
   const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
   const [fresh, setFresh] = useState(false)
   const locked = useRef(false)
+  const queue = useRef(requestQueue())
   const version = useRef(0)
   const live = useRef(false)
   const lastSample = useRef({ stamp: -1, at: 0 })
@@ -55,6 +56,7 @@ export function useDebug() {
   }, [])
   useEffect(() => {
     live.current = true
+    queue.current = requestQueue()
     let timer = 0
     async function poll() {
       if (!locked.current && !document.hidden) {
@@ -69,7 +71,6 @@ export function useDebug() {
           if (live.current && stamp === version.current) {
             setError(message(cause))
             setFresh(false)
-            setState(null)
           }
         }
       }
@@ -78,24 +79,22 @@ export function useDebug() {
     void poll()
     return () => {
       live.current = false
+      queue.current.close()
       ++version.current
       clearTimeout(timer)
     }
   }, [apply])
-  const run = useCallback(async (op: string, fields: Record<string, unknown> = {}) => {
-    if (locked.current) throw Error('请等待当前操作完成')
-    locked.current = true
+  const run = useCallback((op: string, fields: Record<string, unknown> = {}) => {
     ++version.current
-    setBusy(true)
-    try {
-      const data = await debug(op, fields)
-      apply(data)
-      return data
-    } finally {
-      locked.current = false
-      if (live.current) setBusy(false)
-    }
+    return queue.current.enqueue(async () => {
+      locked.current = true
+      try {
+        const data = await debug(op, fields)
+        apply(data)
+        return data
+      } finally { locked.current = false }
+    })
   }, [apply])
-  return { state, error, busy, fresh, run }
+  return { state, error, fresh, run }
 }
 export type DebugSession = ReturnType<typeof useDebug>

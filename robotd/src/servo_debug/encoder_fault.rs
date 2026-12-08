@@ -67,6 +67,34 @@ mod tests {
         duck_control::servo_debug::SimDevice::default().readings
     }
     #[test]
+    fn healthy_selected_servo_is_not_blocked_by_another_servos_transient_alarm() {
+        use duck_control::{
+            FakeIo,
+            safety::{Safety, SafetyConfig},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let h = Hub::new(dir.path().join("profile.json"), true, true);
+        let mut c = Controller::new(&h);
+        let mut fake = FakeIo::new();
+        fake.debug_device.readings[1].error = Some("hardware status 2".into());
+        let mut io = Safety::new(fake, SafetyConfig::default());
+        c.status.active = true;
+        c.device(&mut io, DeviceOp::Read).unwrap();
+        assert!(c.encoder_fault.pending());
+        let (reply, mut receiver) = oneshot::channel();
+        h.queue.lock().unwrap().push_back(Pending {
+            request: Request::OutputLimit {
+                id: JOINT_IDS[0],
+                limit: 500,
+            },
+            reply,
+            until: Instant::now() + Duration::from_secs(1),
+        });
+        c.tick(&h, &mut io, true);
+        assert!(receiver.try_recv().unwrap().is_ok());
+        assert_eq!(c.status.readings[0].output_limit, Some(500));
+    }
+    #[test]
     fn counts_frames_across_joints_and_resets_on_recovery() {
         let now = Instant::now();
         let mut g = Guard::default();
@@ -106,7 +134,7 @@ mod tests {
         let h = Hub::new(dir.path().join("profile.json"), true, true);
         let mut c = Controller::new(&h);
         c.status.active = true;
-        c.status.mode = Mode::Follow;
+        c.status.mode = Mode::Hold;
         c.may_hold = true;
         c.test_targets([2048.; NUM_JOINTS]);
         c.last_read = Some(Instant::now());
@@ -114,7 +142,7 @@ mod tests {
         c.encoder_fault.bad_reads = 1;
         let (reply, mut receiver) = oneshot::channel();
         h.queue.lock().unwrap().push_back(Pending {
-            request: Request::Mode { mode: Mode::Follow },
+            request: Request::Mode { mode: Mode::Hold },
             reply,
             until: Instant::now() + Duration::from_secs(1),
         });
@@ -128,6 +156,49 @@ mod tests {
         assert_eq!(c.status.mode, Mode::Off);
         assert!(!c.may_hold());
         assert!(c.targets().is_none());
+    }
+    #[test]
+    fn first_transient_alarm_in_hold_or_motion_retains_targets_and_recovers() {
+        use duck_control::{
+            FakeIo,
+            safety::{Safety, SafetyConfig},
+        };
+        for moving in [false, true] {
+            for status in [2, 8] {
+                let dir = tempfile::tempdir().unwrap();
+                let hub = Hub::new(dir.path().join("profile.json"), true, true);
+                let mut c = Controller::new(&hub);
+                c.status.active = true;
+                c.status.mode = Mode::Hold;
+                c.may_hold = true;
+                if moving {
+                    c.test_targets([2100.; NUM_JOINTS]);
+                }
+                let targets = c.targets();
+                let mut fake = FakeIo::new();
+                for r in &mut fake.debug_device.readings {
+                    r.torque = Some(true);
+                }
+                fake.debug_device.readings[0].error = Some(format!("hardware status {status}"));
+                let mut io = Safety::new(fake, SafetyConfig::default());
+                c.device(&mut io, DeviceOp::Read).unwrap();
+                assert!(
+                    c.encoder_fault.pending(),
+                    "first status {status} must enter grace"
+                );
+                assert_eq!(c.targets(), targets);
+                assert!(c.status.readings.iter().all(|r| r.torque == Some(true)));
+                let mut healthy = FakeIo::new();
+                for r in &mut healthy.debug_device.readings {
+                    r.torque = Some(true);
+                }
+                let mut healthy = Safety::new(healthy, SafetyConfig::default());
+                c.device(&mut healthy, DeviceOp::Read).unwrap();
+                assert!(!c.encoder_fault.pending());
+                assert_eq!(c.targets(), targets);
+                assert!(c.status.error.is_none());
+            }
+        }
     }
     #[test]
     fn transient_overcurrent_recovers_but_three_bad_frames_fail() {

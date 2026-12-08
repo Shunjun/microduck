@@ -2,7 +2,7 @@
   "schema": "microduck.preview.mouth-axis.v1",
   "parent_body": "jaw_soft",
   "position_mm": [3.1, 0, -18],
-  "axis_parent": [-0.00000064, -1, 0],
+  "axis_parent": [0.00000064, 1, 0],
   "zero_angle": "original_cad_pose",
   "moving_parts": ["jaw", "jaw_soft"],
   "fixed_parts": ["soft_mouth_top"],

@@ -91,29 +91,6 @@ test('safe limits include the standard pose without depending on old direction s
   assert.equal(validGuidedEndpoints(-32768, 2187, 2048), false)
 })
 
-test('reference step centers before follow and advances only after all operations succeed', async () => {
-  const { startReferenceStep } = await import('../src/lib/commissioning.ts')
-  for (const failure of ['enter', 'prepare', 'follow', null]) {
-    const calls = []
-    const actions = {
-      enter: async () => { calls.push('enter'); if (failure === 'enter') throw Error('enter failed') },
-      prepare: async () => { calls.push('prepare'); if (failure === 'prepare') throw Error('prepare failed') },
-      follow: async () => { calls.push('follow'); if (failure === 'follow') throw Error('follow failed') },
-      advance: () => calls.push('advance'),
-    }
-    if (failure) {
-      await assert.rejects(startReferenceStep(actions), /failed/)
-      assert.equal(calls.includes('advance'), false)
-    } else {
-      await startReferenceStep(actions)
-      assert.deepEqual(calls, ['enter', 'prepare', 'follow', 'advance'])
-    }
-  }
-  const calls = []
-  await startReferenceStep({ prepare: async () => calls.push('prepare'), follow: async () => calls.push('follow'), advance: () => calls.push('advance') })
-  assert.deepEqual(calls, ['prepare', 'follow', 'advance'])
-})
-
 test('debug session switch exits the session rather than merely unloading', async () => {
   const { setDebugEnabled } = await import('../src/lib/commissioning.ts')
   const calls = []
@@ -133,9 +110,9 @@ test('resume comes from the robot temporary draft, not a previous browser step',
   assert.equal(resumeCalibrationStep(state), 1)
   assert.equal(resumeCalibrationStep({...state, reference_ticks:Array(15).fill(2048)}), 2)
   assert.equal(resumeCalibrationStep({...state, reference_ticks:Array(15).fill(2048), joint_calibrated:Array(15).fill(true)}), 3)
-  assert.equal(resumeCalibrationStep({...state, reference_ticks:Array(15).fill(2048), joint_calibrated:Array(15).fill(true), imu_mount:[1,0,0,0]}), 4)
+  assert.equal(resumeCalibrationStep({...state, reference_ticks:Array(15).fill(2048), joint_calibrated:Array(15).fill(true), imu_mount:[1,0,0,0]}), 3)
   assert.equal(resumeCalibrationStep({...state, active:false}), 1)
-  assert.equal(resumeCalibrationStep({...state, active:false, reference_ticks:Array(15).fill(2048), joint_calibrated:Array(15).fill(true), imu_mount:[1,0,0,0]}), 4)
+  assert.equal(resumeCalibrationStep({...state, active:false, reference_ticks:Array(15).fill(2048), joint_calibrated:Array(15).fill(true), imu_mount:[1,0,0,0]}), 3)
   assert.equal(resumeCalibrationStep({...state, reference_ticks:Array(15).fill(2048), joint_calibrated:Array(15).fill(true), imu_mount:[1,0,0,0], imu_calibration:{upright:true,forward:false,left:false,complete:false}}), 3)
   assert.equal(resumeCalibrationStep({...state, imu_mount:[1,0,0,0]}), 1)
   assert.equal(resumeCalibrationStep(state, false), 0)
@@ -213,19 +190,27 @@ test('pose capture maps upright, forward and left without supplying guessed moun
 })
 
 
-test('serial Next only probes while explicit Start prepares before following', async () => {
+test('serial Next only probes while explicit Start prepares the zero offset editor', async () => {
   const { startZeroCalibration, verifySerialStep } = await import('../src/lib/commissioning.ts')
   const calls = []
   const state = { active:false, p:12, readings:[{ticks:2048,error:null}], reference_ticks:null, joint_calibrated:Array(15).fill(false), imu_mount:[1,0,0,0], imu_candidate:null }
   const run = async (op, fields) => { calls.push([op,fields]); return state }
   assert.equal((await verifySerialStep(run)).step, 1)
   assert.deepEqual(calls, [['probe',undefined]])
+  for (const saved of [
+    {...state, reference_ticks:Array(15).fill(2048)},
+    {...state, reference_ticks:Array(15).fill(2048), joint_calibrated:Array(15).fill(true)},
+  ]) {
+    const result = await verifySerialStep(async () => saved)
+    assert.equal(result.step,1, 'manual Next must show zero step even with saved calibration')
+    assert.equal(result.state,saved, 'saved values must remain available')
+  }
   calls.length = 0
   await startZeroCalibration(run, state)
-  assert.deepEqual(calls, [['enter',undefined],['reference_prepare',undefined],['mode',{mode:'follow'}]])
+  assert.deepEqual(calls, [['enter',undefined],['zero_offsets_prepare',undefined]])
   calls.length = 0
   await startZeroCalibration(run, {...state,active:true})
-  assert.deepEqual(calls.map(c=>c[0]), ['reference_prepare','mode'])
+  assert.deepEqual(calls.map(c=>c[0]), ['zero_offsets_prepare'])
   await assert.rejects(verifySerialStep(async () => ({...state,readings:[]})), /没有读到有效舵机/)
 })
 
@@ -240,7 +225,7 @@ test('an unfinished IMU retake is incomplete even when an older saved mount exis
 test('limit preview targets each angle before sorting negative-direction bounds', async () => {
   const { limitMoveRequest } = await import('../src/lib/commissioning.ts')
   const { ticksForAngle } = await import('../src/lib/joint-limits.ts')
-  const state = { active:true, mode:'follow', moving:false, joint_states:[{id:20,mode:'follow',target_ticks:null}], readings:[{id:20,ticks:2048,error:null,torque:true}] }
+  const state = { active:true, mode:'hold', moving:false, joint_states:[{id:20,mode:'hold',target_ticks:null}], readings:[{id:20,ticks:2048,error:null,torque:true}] }
   for (const sign of [1,-1]) {
     const targets = [-25,30].map(angle => ticksForAngle(angle,2048,0,sign))
     const endpoints = [...targets].sort((a,b)=>a-b)
@@ -254,7 +239,7 @@ test('limit preview targets each angle before sorting negative-direction bounds'
 
 test('limit preview rejects disabled motion, stale or unhealthy readings and invalid targets', async () => {
   const { limitMoveRequest } = await import('../src/lib/commissioning.ts')
-  const state = { active:true, mode:'hold', moving:false, joint_states:[{id:20,mode:'follow',target_ticks:null}], readings:[{id:20,ticks:2048,error:null,torque:true}] }
+  const state = { active:true, mode:'hold', moving:false, joint_states:[{id:20,mode:'hold',target_ticks:null}], readings:[{id:20,ticks:2048,error:null,torque:true}] }
   const request = {state,fresh:true,id:20,ticks:2000,endpoints:[1800,2300],reference:2048,validEndpoints:true}
   for (const patch of [
     {state:{...state,active:false}}, {state:{...state,joint_states:[{id:20,mode:'off',target_ticks:null}]}}, {state:{...state,joint_states:[{id:20,mode:'unknown',target_ticks:null}]}},
@@ -280,16 +265,16 @@ test('another moving joint and mixed batch context do not block the selected ser
     readings:[{id:20,ticks:2048,error:null,torque:true},{id:21,ticks:2100,error:null,torque:true}] }
   const request = {state,fresh:true,id:20,ticks:2000,endpoints:[1800,2300],reference:2048,validEndpoints:true}
   assert.equal(limitMoveRequest(request).id,20)
-  assert.equal(limitMoveRequest({...request,state:{...state,joint_states:[{id:20,mode:'follow',target_ticks:null},state.joint_states[1]]}}).id,20)
+  assert.equal(limitMoveRequest({...request,state:{...state,joint_states:[{id:20,mode:'hold',target_ticks:null},state.joint_states[1]]}}).id,20)
   assert.throws(()=>limitMoveRequest({...request,id:21}), /移动完成/)
-  assert.throws(()=>limitMoveRequest({...request,id:22}), /保持或跟随/)
+  assert.throws(()=>limitMoveRequest({...request,id:22}), /保持/)
 })
 
 test('batch mode selection reflects uniform actual joint modes and clears for mixed or moving', async () => {
   const { uniformJointMode } = await import('../src/lib/commissioning.ts')
   const states = mode => Array.from({length:15},(_,i)=>({id:i+1,mode,target_ticks:null}))
-  for (const mode of ['off','hold','follow']) assert.equal(uniformJointMode(states(mode)),mode)
-  assert.equal(uniformJointMode([{...states('follow')[0],mode:'hold'},...states('follow').slice(1)]),'')
+  for (const mode of ['off','hold']) assert.equal(uniformJointMode(states(mode)),mode)
+  assert.equal(uniformJointMode([{...states('hold')[0],mode:'off'},...states('hold').slice(1)]),'')
   assert.equal(uniformJointMode(states('moving')),'')
   assert.equal(uniformJointMode([]),'')
   assert.equal(uniformJointMode(undefined),'')
@@ -319,7 +304,7 @@ test('all standard HD1910 calibration samples display normal installation', asyn
   const { installationDirection, encoderDirection, standardEncoderDirection, directionDemoSign, beginDirectionCalibration, confirmDirectionCalibration } = await import('../src/lib/commissioning.ts')
   const ids = [20,21,22,23,24,30,31,32,33,34,10,11,12,13,14]
   for (const [index,id] of ids.entries()) {
-    const baseline = id === 34 ? 1 : -1
+    const baseline = -1
     assert.equal(standardEncoderDirection('feetech1910', id), baseline)
     assert.equal(standardEncoderDirection('xl330', id), 1)
     const measured = confirmDirectionCalibration(beginDirectionCalibration(id, 2000, index), id,
@@ -329,4 +314,28 @@ test('all standard HD1910 calibration samples display normal installation', asyn
     assert.equal(installationDirection(-measured, 'feetech1910', id), -1)
     assert.equal(encoderDirection(1, 'feetech1910', id), baseline)
   }
+})
+
+test('limit drafts preserve partial edits and are parsed only for actions', async () => {
+  const { limitDraftFromAngles, anglesFromLimitDraft } = await import('../src/lib/joint-limits.ts')
+  assert.deepEqual(limitDraftFromAngles([-25, 30]), ['-25', '30'])
+  assert.deepEqual(anglesFromLimitDraft(['-12.50', '30.']), [-12.5, 30])
+  for (const text of ['', '-', '.', '-.', ' ', 'Infinity', '0x10']) {
+    const parsed = anglesFromLimitDraft([text, '30'])
+    assert.ok(Number.isNaN(parsed[0]), `unfinished or invalid draft: ${text}`)
+    assert.equal(parsed[1], 30)
+  }
+  assert.deepEqual(anglesFromLimitDraft(['40', '30']), [40, 30], 'editing must not reorder or clamp endpoints')
+})
+
+
+test('HD1910 mouth opening decreases encoder ticks but displays positive model angles and normal installation', async () => {
+  const { beginDirectionCalibration, confirmDirectionCalibration, installationDirection, encoderDirection } = await import('../src/lib/commissioning.ts')
+  const { ticksForAngle, angleForTicks } = await import('../src/lib/joint-limits.ts')
+  const sign = confirmDirectionCalibration(beginDirectionCalibration(34,2048,9),34,1934)
+  assert.equal(installationDirection(sign,'feetech1910',34),1)
+  const normal = encoderDirection(1,'feetech1910',34)
+  assert.equal(ticksForAngle(10,2048,0,normal),1934)
+  assert.ok(angleForTicks(1934,2048,0,normal)>0)
+  assert.ok(ticksForAngle(-5,2048,0,normal)>2048)
 })

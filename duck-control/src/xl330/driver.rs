@@ -24,6 +24,24 @@ impl RobotIo for DynamixelIo {
     fn calibration_snapshot(&mut self) -> Result<crate::servo_calibration::Snapshot> {
         self.snapshot()
     }
+    fn calibration_snapshot_joint(&mut self, id: u8) -> Result<crate::servo_calibration::Snapshot> {
+        self.snapshot_joint(id)
+    }
+    fn calibration_apply_joint(
+        &mut self,
+        snapshot: &crate::servo_calibration::Snapshot,
+    ) -> Result<()> {
+        self.apply_debug_joint(snapshot)
+    }
+    fn servo_configure_joint(&mut self, joint: crate::servo_debug::JointSetting) -> Result<()> {
+        let i = JOINT_IDS
+            .iter()
+            .position(|id| *id == joint.id)
+            .ok_or_else(|| IoError::Calibration("unknown servo".into()))?;
+        let mut settings = self.calibration;
+        settings[i] = joint;
+        self.set_calibration(&settings)
+    }
     fn calibration_apply(&mut self, snapshot: &crate::servo_calibration::Snapshot) -> Result<()> {
         self.apply_calibration(snapshot)
     }

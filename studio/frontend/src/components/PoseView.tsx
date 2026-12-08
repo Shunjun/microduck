@@ -5,7 +5,9 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { message } from '@/lib/api'
 import { useFeedback } from './StudioUI'
+import { cn } from '@/lib/utils'
 
+interface PoseCamera { yaw: number; pitch: number; zoom: number }
 interface PoseProps {
   angles?: number[]
   orientation?: number[]
@@ -13,9 +15,11 @@ interface PoseProps {
   selectedJoint?: number
   focusSelected?: boolean
   rotationDirection?: number
+  view?: PoseCamera
+  interactive?: boolean
   children?: ReactNode
 }
-export function PoseView({ angles, orientation, label, selectedJoint = -1, rotationDirection = 0, focusSelected = false, children }: PoseProps) {
+export function PoseView({ angles, orientation, label, selectedJoint = -1, rotationDirection = 0, focusSelected = false, view, interactive = true, children }: PoseProps) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const surface = useRef<HTMLDivElement>(null)
   const engine = useRef<Preview | null>(null)
@@ -37,6 +41,11 @@ export function PoseView({ angles, orientation, label, selectedJoint = -1, rotat
   useEffect(() => {
     if (angles) engine.current?.pose(angles, orientation)
   }, [angles, orientation])
+  useEffect(() => {
+    if (!view || !engine.current) return
+    Object.assign(engine.current, view)
+    engine.current.draw()
+  }, [view, loaded])
   useEffect(() => { engine.current?.highlightJoint(selectedJoint) }, [selectedJoint])
   useEffect(() => { engine.current?.showRotation(rotationDirection) }, [rotationDirection])
   useEffect(() => { if (loaded && focusSelected && selectedJoint >= 0) engine.current?.focusJoint(selectedJoint) }, [loaded, focusSelected, selectedJoint])
@@ -47,8 +56,8 @@ export function PoseView({ angles, orientation, label, selectedJoint = -1, rotat
     >
       <canvas
         ref={canvas}
-        className="absolute inset-0 size-full touch-none"
-        aria-label="三维姿态，拖动旋转，滚轮缩放"
+        className={cn("absolute inset-0 size-full touch-none", !interactive && "pointer-events-none")}
+        aria-label={interactive ? "三维姿态，拖动旋转，滚轮缩放" : "三维姿态示意"}
       />
       <Badge className="absolute left-4 top-4" variant="secondary">
         {label}
@@ -64,7 +73,7 @@ export function PoseView({ angles, orientation, label, selectedJoint = -1, rotat
       {loaded && !!rotationDirection && !engine.current?.hasJointAxis(selectedJoint) &&
         <p className="absolute inset-x-4 bottom-14 text-center text-xs text-muted-foreground">此关节的模型未提供旋转轴，暂不显示方向箭头。</p>}
       {children}
-      <div className="pointer-events-none absolute inset-x-4 bottom-4 flex justify-between">
+      {interactive && <div className="pointer-events-none absolute inset-x-4 bottom-4 flex justify-between">
         <Button
           variant="secondary"
           size="sm"
@@ -83,7 +92,7 @@ export function PoseView({ angles, orientation, label, selectedJoint = -1, rotat
           <Expand data-icon="inline-start" />
           展开画面
         </Button>
-      </div>
+      </div>}
     </div>
   )
 }

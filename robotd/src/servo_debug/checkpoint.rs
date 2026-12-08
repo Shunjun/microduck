@@ -111,6 +111,18 @@ impl Controller {
             }
             saved.document["joints"] = json!(joints);
         }
+        if actual.driver == duck_control::servo_calibration::Driver::Feetech1910
+            && !saved.document["commissioning_reference_ticks"].is_null()
+        {
+            let mut target = actual.clone();
+            for (r, j) in target.joints.iter_mut().zip(&joints) {
+                r.offset = j
+                    .offset_ticks
+                    .ok_or("saved zero is missing its RAM offset")?;
+            }
+            io.calibration_apply_ram_offsets(&target)
+                .map_err(|e| e.to_string())?;
+        }
         self.status = Status::from_profile(profile, self.status.simulated, true);
         self.status.active = true;
         self.status.settings = joints;

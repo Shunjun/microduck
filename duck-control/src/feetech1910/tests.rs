@@ -370,23 +370,82 @@ fn calibrated_robotio_matches_training_units_without_eeprom_writes() {
     assert!(io.bus.bus.expected.is_empty());
 }
 #[test]
-fn transport_failure_clears_imu_readiness() {
-    let ids = [1];
-    let mut mock = MockBus::identified(&ids);
-    for n in 0..25 {
-        mock.feedback(&ids, vec![0; 15], imu_sample(n));
-    }
-    mock.push(
-        Request::SyncRead(vec![1, 200], 56, 15),
-        Err(fail("timeout")),
-    );
-    let mut bus = FeetechBus::new(mock, ids.to_vec(), [1., 0., 0., 0.]).unwrap();
-    for _ in 0..25 {
+fn a_short_transport_drop_preserves_fresh_imu_readiness() {
+    for diagnostic_drop in [false, true] {
+        let ids = [1];
+        let mut mock = MockBus::identified(&ids);
+        for n in 0..25 {
+            mock.feedback(&ids, vec![0; 15], imu_sample(n));
+        }
+        if diagnostic_drop {
+            mock.push(
+                Request::SyncRead(vec![1, 200], 56, 15),
+                Ok(vec![vec![0; 15], imu_sample(25)]),
+            );
+            mock.push(Request::Read(200, 90, 96), Err(fail("timeout")));
+        } else {
+            mock.push(
+                Request::SyncRead(vec![1, 200], 56, 15),
+                Err(fail("timeout")),
+            );
+        }
+        mock.feedback(&ids, vec![0; 15], imu_sample(26));
+        let mut bus = FeetechBus::new(mock, ids.to_vec(), [1., 0., 0., 0.]).unwrap();
+        for _ in 0..25 {
+            bus.read().unwrap();
+        }
+        assert!(bus.imu_ready());
+        assert!(
+            bus.read().is_err(),
+            "a failed transaction must still be reported"
+        );
+        assert!(
+            bus.imu_ready(),
+            "a recent valid orientation must not require another 25-frame warm-up"
+        );
         bus.read().unwrap();
+        assert!(bus.imu_ready());
+        std::thread::sleep(imu::MAX_SAMPLE_AGE + std::time::Duration::from_millis(5));
+        assert!(
+            !bus.imu_ready(),
+            "preserving convergence must never preserve stale readiness"
+        );
+        assert!(bus.bus.expected.is_empty());
     }
-    assert!(bus.imu_ready());
-    assert!(bus.read().is_err());
-    assert!(!bus.imu_ready());
+}
+
+#[test]
+fn invalid_sensor_feedback_still_discards_imu_convergence() {
+    for fault in 0..3 {
+        let ids = [1];
+        let mut mock = MockBus::identified(&ids);
+        for n in 0..25 {
+            mock.feedback(&ids, vec![0; 15], imu_sample(n));
+        }
+        let mut raw = imu_sample(25);
+        if fault == 2 {
+            raw[13] = 2;
+        }
+        mock.feedback(&ids, vec![0; 15], raw);
+        let diag = &mut mock.expected.back_mut().unwrap().1.as_mut().unwrap()[0];
+        if fault == 0 {
+            diag[84] = 2;
+        }
+        if fault == 1 {
+            diag[12..16].copy_from_slice(&101u32.to_le_bytes());
+        }
+        mock.feedback(&ids, vec![0; 15], imu_sample(26));
+        let mut bus = FeetechBus::new(mock, ids.to_vec(), [1., 0., 0., 0.]).unwrap();
+        for _ in 0..25 {
+            bus.read().unwrap();
+        }
+        assert!(bus.imu_ready());
+        assert!(bus.read().is_err(), "fault {fault}");
+        assert!(!bus.imu_ready(), "fault {fault} must reset convergence");
+        bus.read().unwrap();
+        assert!(!bus.imu_ready(), "fault {fault} requires a full warm-up");
+        assert!(bus.bus.expected.is_empty());
+    }
 }
 
 #[test]
@@ -580,14 +639,14 @@ fn debug_output_limit_rejects_mismatched_readback() {
 }
 
 #[test]
-fn debug_follow_rejects_multiturn_goals_before_any_bus_write() {
+fn debug_target_rejects_multiturn_goals_before_any_bus_write() {
     use crate::servo_debug::{DeviceOp, SimDevice};
     for ticks in [-6144, -1, 4096, 10240] {
         let mut bus = MockBus::default();
         let result = super::debug::exchange(
             &mut bus,
             &mut SimDevice::default().joints,
-            &DeviceOp::FollowPosition { id: 20, ticks },
+            &DeviceOp::CommissioningPosition { id: 20, ticks },
         );
         assert!(result.is_err());
         assert!(bus.expected.is_empty());

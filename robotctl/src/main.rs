@@ -9011,7 +9011,7 @@ mod servo_debug_cli_tests {
                 vec!["enter", "--yes"],
                 vec!["exit", "--yes"],
                 vec!["scan"],
-                vec!["mode", "follow", "--yes"],
+                vec!["mode", "hold", "--yes"],
                 vec!["mode", "off", "--yes"],
                 vec!["prepare", "--yes"],
                 vec!["finish", "--yes"],
@@ -9023,5 +9023,6 @@ mod servo_debug_cli_tests {
         assert!(
             Cli::try_parse_from(["robotctl", "debug", "mode", "follow", "--p", "255"]).is_err()
         );
+        assert!(Cli::try_parse_from(["robotctl", "debug", "mode", "follow", "--yes"]).is_err());
     }
 }

@@ -1,12 +1,6 @@
 //! Each joint owns exactly one control state and its active goal.
 use super::*;
 
-#[derive(Clone, Copy)]
-pub(super) enum ResumeMode {
-    Hold,
-    Follow,
-}
-
 #[derive(Clone, Copy, Default)]
 pub(super) enum JointControl {
     #[default]
@@ -14,10 +8,8 @@ pub(super) enum JointControl {
     Hold {
         target: i32,
     },
-    Follow(follow::Follow),
     Moving {
         motion: commanded::CommandedMotion,
-        resume: ResumeMode,
     },
 }
 
@@ -43,12 +35,7 @@ impl JointRuntime {
     pub(super) fn moving(self) -> bool {
         self.control.moving()
     }
-    pub(super) fn soft(self) -> bool {
-        self.control.soft()
-    }
-    pub(super) fn follows(self) -> bool {
-        self.control.follows()
-    }
+
     pub(super) fn summary(self) -> JointState {
         self.control.summary(self.id)
     }
@@ -59,7 +46,6 @@ impl JointRuntime {
 pub enum JointMode {
     Off,
     Hold,
-    Follow,
     Moving,
 }
 
@@ -76,37 +62,19 @@ impl JointControl {
         match self {
             Self::Off => None,
             Self::Hold { target } => Some(target),
-            Self::Follow(state) => Some(state.target()),
             Self::Moving { motion, .. } => Some(motion.target),
         }
     }
     pub(super) fn moving(self) -> bool {
         matches!(self, Self::Moving { .. })
     }
-    pub(super) fn soft(self) -> bool {
-        match self {
-            Self::Follow(state) => state.soft(),
-            Self::Moving { motion, .. } => motion.soft,
-            _ => false,
-        }
-    }
-    pub(super) fn follows(self) -> bool {
-        matches!(
-            self,
-            Self::Follow(_)
-                | Self::Moving {
-                    resume: ResumeMode::Follow,
-                    ..
-                }
-        )
-    }
+
     pub(super) fn summary(self, id: u8) -> JointState {
         JointState {
             id,
             mode: match self {
                 Self::Off => JointMode::Off,
                 Self::Hold { .. } => JointMode::Hold,
-                Self::Follow(_) => JointMode::Follow,
                 Self::Moving { .. } => JointMode::Moving,
             },
             target_ticks: self.target(),
@@ -130,7 +98,6 @@ impl Controller {
             state
         });
         self.status.moving = self.any_moving();
-        self.status.follow_soft = self.joints.map(JointRuntime::soft);
     }
     pub(super) fn any_moving(&self) -> bool {
         self.joints.iter().any(|j| j.moving())
@@ -145,17 +112,10 @@ impl Controller {
             joint.control = JointControl::Off;
         }
         self.encoder_fault = encoder_fault::Guard::default();
+        self.overload = overload::Guard::default();
         self.sync_joint_status();
     }
-    pub(super) fn only_passive_follow(&self) -> bool {
-        self.joints
-            .iter()
-            .any(|j| matches!(j.control, JointControl::Follow(_)))
-            && self
-                .joints
-                .iter()
-                .all(|j| matches!(j.control, JointControl::Off | JointControl::Follow(_)))
-    }
+
     pub(super) fn set_joint_mode<T: duck_control::RobotIo>(
         &mut self,
         io: &mut duck_control::safety::Safety<T>,
@@ -184,13 +144,11 @@ impl Controller {
             && self.status.reference_ticks.is_none()
             && !self.status.reference_prepared
         {
-            return Err("click Start Calibration before enabling hold or follow".into());
+            return Err("click Start Calibration before enabling hold".into());
         }
-        let p = self.mode_gain(mode);
-        if mode == Mode::Follow && self.status.follow_output_limit == 0 {
-            return Err("set follow output above zero before enabling follow".into());
-        }
-        let current = self.positions()?[index];
+        let p = self.normal_p;
+
+        let current = self.position(id)?;
         if !(0..=4095).contains(&current) {
             return Err("joint position outside single-turn range".into());
         }
@@ -205,9 +163,7 @@ impl Controller {
             .iter()
             .find(|r| r.id == id)
             .ok_or("missing joint feedback")?;
-        if mode == Mode::Follow {
-            reading.load_percent().map_err(|e| e.to_string())?;
-        }
+
         let original = self.joints[index]
             .original_output_limit
             .or(reading.output_limit)
@@ -223,13 +179,13 @@ impl Controller {
                     on: false,
                 },
             )?;
-            if mode == Mode::Follow {
+            {
                 self.joints[index].original_output_limit = Some(original);
                 self.device(
                     io,
                     DeviceOp::OutputLimit {
                         id,
-                        limit: original.min(self.status.follow_output_limit),
+                        limit: original.min(self.status.debug_output_limit),
                     },
                 )?;
             }
@@ -249,11 +205,7 @@ impl Controller {
                     on: true,
                 },
             )?;
-            self.joints[index].control = if mode == Mode::Follow {
-                JointControl::Follow(follow::Follow::new(current))
-            } else {
-                JointControl::Hold { target: current }
-            };
+            self.joints[index].control = JointControl::Hold { target: current };
             self.sync_joint_status();
             Ok::<(), String>(())
         })();
@@ -262,7 +214,7 @@ impl Controller {
             Err(reason) => Err(self.motion_failed(io, reason)),
         }
     }
-    /// Replace the user's runtime ceiling, including the value restored after follow.
+    /// Replace the user's runtime ceiling, including the value restored after debug holding.
     pub(super) fn set_output_ceiling<T: duck_control::RobotIo>(
         &mut self,
         io: &mut duck_control::safety::Safety<T>,
@@ -278,11 +230,7 @@ impl Controller {
             .ok_or("unknown joint")?;
         let original = self.joints[index].original_output_limit;
         let applied = if original.is_some() {
-            limit.min(if self.joints[index].soft() {
-                follow::SOFT_LIMIT
-            } else {
-                self.status.follow_output_limit
-            })
+            limit.min(self.status.debug_output_limit)
         } else {
             limit
         };
@@ -301,12 +249,8 @@ impl Controller {
     #[cfg(test)]
     pub(super) fn test_targets(&mut self, targets: [f64; NUM_JOINTS]) {
         for (joint, t) in self.joints.iter_mut().zip(targets) {
-            joint.control = if self.status.mode == Mode::Follow {
-                JointControl::Follow(follow::Follow::new(t.round() as i32))
-            } else {
-                JointControl::Hold {
-                    target: t.round() as i32,
-                }
+            joint.control = JointControl::Hold {
+                target: t.round() as i32,
             };
         }
         self.sync_joint_status();
@@ -316,6 +260,32 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_hold_uses_eighty_percent_without_raising_lower_ceilings() {
+        {
+            let mode = Mode::Hold;
+            let (dir, mut c, mut io) = cache_fixture();
+            let path = dir.path().join("profile.json");
+            c.execute(&path, &mut io, Request::Mode { mode }).unwrap();
+            assert!(
+                c.status
+                    .readings
+                    .iter()
+                    .all(|r| r.output_limit == Some(800))
+            );
+            c.execute(
+                &path,
+                &mut io,
+                Request::OutputLimit {
+                    id: JOINT_IDS[0],
+                    limit: 150,
+                },
+            )
+            .unwrap();
+            assert_eq!(c.status.readings[0].output_limit, Some(150));
+        }
+    }
     use duck_control::{
         FakeIo,
         safety::{Safety, SafetyConfig},
@@ -338,13 +308,13 @@ mod tests {
         let (dir, mut c, mut io) = cache_fixture();
         c.configure_gains(6, 2);
         let path = dir.path().join("profile.json");
-        c.execute(&path, &mut io, Request::Mode { mode: Mode::Follow })
+        c.execute(&path, &mut io, Request::Mode { mode: Mode::Hold })
             .unwrap();
         assert!(
             io.servo_debug(&DeviceOp::Read)
                 .unwrap()
                 .iter()
-                .all(|r| r.p == Some(2))
+                .all(|r| r.p == Some(6))
         );
         c.execute(
             &path,
@@ -377,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn chosen_output_ceiling_survives_follow_and_unload() {
+    fn chosen_output_ceiling_survives_hold_and_unload() {
         let (dir, mut c, mut io) = cache_fixture();
         let path = dir.path().join("profile.json");
         c.execute(
@@ -385,7 +355,7 @@ mod tests {
             &mut io,
             Request::JointMode {
                 id: JOINT_IDS[0],
-                mode: Mode::Follow,
+                mode: Mode::Hold,
             },
         )
         .unwrap();
@@ -440,13 +410,13 @@ mod tests {
     }
 
     #[test]
-    fn verified_cap_restore_survives_immediate_off_follow_cycle_without_read() {
+    fn verified_cap_restore_survives_immediate_off_hold_cycle_without_read() {
         for batch_off in [false, true] {
             let (dir, mut c, mut io) = cache_fixture();
             let path = dir.path().join("profile.json");
-            let follow = || Request::JointMode {
+            let hold = || Request::JointMode {
                 id: JOINT_IDS[0],
-                mode: Mode::Follow,
+                mode: Mode::Hold,
             };
             let off = || {
                 if batch_off {
@@ -458,13 +428,13 @@ mod tests {
                     }
                 }
             };
-            c.execute(&path, &mut io, follow()).unwrap();
+            c.execute(&path, &mut io, hold()).unwrap();
             c.device(&mut io, DeviceOp::Read).unwrap();
             let sampled = c.last_read;
-            assert_eq!(c.status.readings[0].output_limit, Some(FOLLOW_OUTPUT_LIMIT));
+            assert_eq!(c.status.readings[0].output_limit, Some(DEBUG_OUTPUT_LIMIT));
             c.execute(&path, &mut io, off()).unwrap();
             assert_eq!(c.status.readings[0].output_limit, Some(1000));
-            c.execute(&path, &mut io, follow()).unwrap();
+            c.execute(&path, &mut io, hold()).unwrap();
             assert_eq!(c.joints[0].original_output_limit, Some(1000));
             c.execute(&path, &mut io, off()).unwrap();
             assert_eq!(c.last_read, sampled);
@@ -513,7 +483,7 @@ mod tests {
             &mut io,
             Request::JointMode {
                 id: JOINT_IDS[0],
-                mode: Mode::Follow,
+                mode: Mode::Hold,
             },
         )
         .unwrap();
@@ -528,9 +498,9 @@ mod tests {
         .unwrap();
         c.device(&mut io, DeviceOp::Read).unwrap();
         assert_eq!(c.status.mode, Mode::Off);
-        assert_eq!(c.status.readings[0].p, Some(2));
+        assert_eq!(c.status.readings[0].p, Some(6));
         assert_eq!(c.status.readings[1].p, Some(6));
-        assert_eq!(c.status.joint_states[0].mode, JointMode::Follow);
+        assert_eq!(c.status.joint_states[0].mode, JointMode::Hold);
         assert_eq!(c.status.joint_states[1].mode, JointMode::Hold);
         let initial = c.positions().unwrap();
         c.execute(

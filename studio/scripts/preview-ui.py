@@ -33,9 +33,9 @@ class Device:
         self.port = "/dev/ttyS0"
         self.state = dict(
             active=False, simulated=True, calibration_required=True, calibration_error=None,
-            calibration_checkpoint=False, reference_prepared=False,
-            calibration_temporary=False, mode="off", p=20, follow_output_limit=40,
-            follow_soft=[False]*15, joint_states=[dict(id=id_, mode="off", target_ticks=None) for id_ in IDS],
+            calibration_checkpoint=False, reference_prepared=False, zero_offset_editor=None,
+            calibration_temporary=False, mode="off", p=20, debug_output_limit=800,
+            joint_states=[dict(id=id_, mode="off", target_ticks=None, output_ceiling=1000) for id_ in IDS],
             reference_ticks=None, joint_calibrated=[False]*15,
             mirrored=[False]*15, names=NAMES, reference=HOME, settings=[dict(
                 id=id_, direction=None, min_ticks=None, max_ticks=None,
@@ -69,6 +69,48 @@ class Device:
                 s["calibration_temporary"] = True
         elif op == "exit":
             s.update(active=False, mode="off")
+        elif op == "zero_offsets_prepare":
+            if not s["active"]:
+                raise ValueError("请先开启调试模式")
+            if self.driver == "xl330":
+                raise ValueError("XL330 使用固定零位")
+            editor = []
+            for reading, joint, setting in zip(s["readings"],s["joint_states"],s["settings"]):
+                initial = (reading["offset_ticks"]+reading["ticks"]) % 4096-2048
+                editor.append(dict(id=reading["id"],start_ticks=reading["ticks"],
+                    hardware_offset=reading["offset_ticks"],initial_offset=initial,
+                    candidate_offset=initial,target_ticks=reading["ticks"]))
+                joint.update(mode="hold",target_ticks=reading["ticks"])
+                setting.update(direction=None,min_ticks=None,max_ticks=None)
+            s.update(reference_prepared=True,calibration_checkpoint=True,calibration_temporary=True,
+                     reference_ticks=None,reference=[0.0]*15,zero_offset_editor=editor,
+                     joint_calibrated=[False]*15,mirrored=[False]*15,mode="hold")
+        elif op == "zero_offset_preview":
+            if not s["zero_offset_editor"] or not s["reference_prepared"]:
+                raise ValueError("请先开始零位调节")
+            i = IDS.index(body["id"])
+            joint = s["zero_offset_editor"][i]
+            offset = body["offset"]
+            target = joint["start_ticks"]+offset-joint["initial_offset"]
+            if not isinstance(offset,int) or not -4095 <= offset <= 4095 or not 0 <= target <= 4095:
+                raise ValueError("零位预览超出编码器范围")
+            joint.update(candidate_offset=offset,target_ticks=target)
+            if s["joint_states"][i]["mode"] != "off":
+                s["joint_states"][i].update(mode="hold",target_ticks=target)
+                s["readings"][i]["ticks"] = target
+        elif op == "zero_offsets_save":
+            editor = s["zero_offset_editor"]
+            if not editor:
+                raise ValueError("请先开始零位调节")
+            for reading, joint, setting, candidate in zip(s["readings"],s["joint_states"],s["settings"],editor):
+                shift = candidate["hardware_offset"]-candidate["candidate_offset"]
+                reading["ticks"] += shift
+                reading["offset_ticks"] = candidate["candidate_offset"]
+                if joint["target_ticks"] is not None:
+                    joint["target_ticks"] += shift
+                setting.update(zero_ticks=2048,offset_ticks=candidate["candidate_offset"])
+            s.update(zero_offset_editor=None,reference_ticks=[2048]*15,reference=[0.0]*15,
+                     calibration_checkpoint=True,calibration_temporary=True)
         elif op == "reference_prepare" and self.driver != "xl330":
             s.update(reference_prepared=True, calibration_checkpoint=True, calibration_temporary=True, reference_ticks=None,
                      joint_calibrated=[False]*15, mirrored=[False]*15)
@@ -81,7 +123,7 @@ class Device:
             s["readings"][IDS.index(body["id"])]["ticks"] = body["ticks"]
         elif op == "mode":
             mode = body["mode"]
-            if mode not in ("off", "hold", "follow"):
+            if mode not in ("off", "hold"):
                 raise ValueError("无效的关节模式")
             s.update(mode=mode, p=body.get("p", s["p"]))
             for joint, reading in zip(s["joint_states"], s["readings"]):
@@ -103,7 +145,7 @@ class Device:
             if not s["active"]:
                 raise ValueError("请先开启调试模式")
             mode = body["mode"]
-            if mode not in ("off", "hold", "follow"):
+            if mode not in ("off", "hold"):
                 raise ValueError("无效的关节模式")
             i = IDS.index(body["id"])
             s["joint_states"][i].update(mode=mode, target_ticks=None)
@@ -112,7 +154,7 @@ class Device:
         elif op in ("move_to_limit", "position"):
             i = IDS.index(body["id"])
             joint, reading = s["joint_states"][i], s["readings"][i]
-            if not s["active"] or joint["mode"] not in ("hold", "follow"):
+            if not s["active"] or joint["mode"] not in ("hold",):
                 raise ValueError("当前关节未准备好移动")
             ticks = body["ticks"]
             settings = s["settings"][i]
@@ -142,6 +184,25 @@ class Device:
                         raise ValueError("标准站姿超出此关节限位")
                     reading["ticks"] = target
                     joint["target_ticks"] = target
+        elif op == "joint_adjustment":
+            i = IDS.index(body["id"])
+            reading, joint = s["readings"][i], s["joint_states"][i]
+            setting = s["settings"][i]
+            offset = body.get("offset")
+            if offset is not None:
+                if reading["offset_ticks"] != body.get("expected_offset"):
+                    raise ValueError("hardware offset changed; refresh before saving")
+                shift = reading["offset_ticks"]-offset
+                reading["ticks"] += shift
+                if joint["target_ticks"] is not None:
+                    joint["target_ticks"] += shift
+                reading["offset_ticks"] = offset
+                setting["offset_ticks"] = offset
+            setting.update(direction=body["direction"], min_ticks=body["min_ticks"], max_ticks=body["max_ticks"])
+            s["joint_calibrated"][i] = True
+            if body.get("output_limit") is not None:
+                joint["output_ceiling"] = body["output_limit"]
+                reading["output_limit"] = min(body["output_limit"],s["debug_output_limit"])
         elif op == "joint_calibration":
             i = IDS.index(body["id"])
             direction = body.get("direction", 1)
@@ -193,7 +254,6 @@ class Device:
         s["moving"] = any(joint["mode"] == "moving" for joint in s["joint_states"])
         for i, (joint, reading) in enumerate(zip(s["joint_states"], s["readings"])):
             reading["torque"] = s["active"] and joint["mode"] != "off"
-            s["follow_soft"][i] = s["active"] and joint["mode"] == "follow"
         return s
 
 

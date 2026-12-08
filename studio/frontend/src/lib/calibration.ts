@@ -59,7 +59,7 @@ export function debugPose(state: DebugState, fresh: boolean) {
 
 export function finishProblems(state: DebugState) {
   const problems: string[] = []
-  if (!reusablePose(state)) problems.push('请先应用 15 个关节的方向与限位，采集并保存标准姿态。')
+  if (!reusablePose(state)) problems.push('请先保存零位，并暂存全部关节的方向与限位。')
   if (!reusableImu(state)) problems.push('请确认安装方向，并独立保存身体 IMU 标定。')
   return problems
 }
